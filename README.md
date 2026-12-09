@@ -138,6 +138,12 @@ the standard controls (message boxes) and a PNG screenshot in the model folder
 processes were idle (`waiting_for_input`) or `busy`. This is read-only: nothing
 is clicked or typed, and no other application's windows are looked at.
 
+A window whose program is frozen is reported with `responding: false` (Windows
+shows it blank / "Not Responding"); its screenshot is then copied from the
+screen (`screenshot_method: screen`) because a frozen program cannot draw
+itself. `process_details` gives each process's command line, working folder,
+threads, open files and whether its parent is still alive.
+
 `FORCEnnn.DAT`/`MATRXnnn.DAT` without `RESLTnnn.DAT` means the stiffness matrix
 was assembled but the solution did not finish — usually an unstable model.
 

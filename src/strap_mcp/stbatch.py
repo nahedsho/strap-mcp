@@ -263,6 +263,7 @@ class RunResult:
     windows: list[dict] = field(default_factory=list)          # captured before ending
     stall_kind: str | None = None             # message_box | waiting_for_input | busy
     timeline: list[dict] = field(default_factory=list)         # windows as they changed
+    process_details: list[dict] = field(default_factory=list)  # at the stall, before ending
 
     @property
     def outputs(self) -> list[str]:
@@ -290,6 +291,7 @@ class RunResult:
             "stall_kind": self.stall_kind,
             "windows": self.windows,
             "timeline": self.timeline,
+            "process_details": self.process_details,
         }
 
 
@@ -494,8 +496,11 @@ def run_stbatch(
             stall_kind = "waiting_for_input" if idle_cpu < 0.05 * max(quiet, 1.0) else "busy"
         if capture:
             windows = capture_windows(set(LIVE_PIDS), directory, run_file.stem)
+        details = process_details(set(LIVE_PIDS))
         if end_processes:
             ended = _end_ours()
+    else:
+        details = []
     after = _snapshot(directory, run_file.name)
     changed = sorted(n for n, st in after.items() if before.get(n) != st)
     error_text = {n: read_error_file(directory / n) for n in changed if _is_err(n)}
@@ -548,6 +553,7 @@ def run_stbatch(
     result.windows = windows
     result.stall_kind = stall_kind
     result.timeline = timeline
+    result.process_details = details
     return result
 
 
@@ -569,6 +575,7 @@ def _record(wins: list[dict], timeline: list[dict], last_shot: dict[tuple, float
             shot = screenshot(w, folder / f"{stem}_t{int(t):04d}s_w{i + 1}.png")
             if shot:
                 rec["screenshot"] = shot
+                rec["screenshot_method"] = w.get("screenshot_method")
                 last_shot[ident] = t
                 taken += 1
         timeline.append(rec)
@@ -586,6 +593,38 @@ def assembly_progress(windows: list[dict]) -> tuple[int, int] | None:
                 except ValueError:
                     return None
     return None
+
+
+def process_details(pids: set[int]) -> list[dict]:
+    """How the run's processes were started and what they hold: command line,
+    working folder, status, threads, open files, and whether the parent is
+    still alive. Read-only (psutil); fields that cannot be read are skipped."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    out = []
+    for pid in sorted(pids):
+        try:
+            p = psutil.Process(pid)
+        except psutil.Error:
+            continue
+        info: dict = {"pid": pid}
+        for key, call in (("name", p.name), ("exe", p.exe), ("cmdline", p.cmdline),
+                          ("cwd", p.cwd), ("status", p.status), ("threads", p.num_threads),
+                          ("parent_pid", p.ppid)):
+            try:
+                info[key] = call()
+            except (psutil.Error, OSError):
+                pass
+        try:
+            info["open_files"] = sorted(f.path for f in p.open_files())[:50]
+        except (psutil.Error, OSError):
+            pass
+        if "parent_pid" in info:
+            info["parent_alive"] = psutil.pid_exists(info["parent_pid"])
+        out.append(info)
+    return out
 
 
 def _end_ours() -> list[dict]:
