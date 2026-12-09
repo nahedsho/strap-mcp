@@ -44,7 +44,9 @@ class Config:
     read_only: bool = False                # refuse any MODEL NEW / SOLVE / write
     dry_run: bool = False                  # generate files but never execute STBatch
     timeout_s: int = 3600                  # max wall-clock for a STBatch invocation
-    idle_s: int = 180                      # no CPU/file progress this long -> 'stalled'
+    idle_s: int = 180                      # no file progress this long -> 'stalled'
+    end_processes: bool = True             # end this run's STRAP processes when stuck/done
+    launch_from: str = "model"             # STBatch working folder: model | install
 
     # --- licence declaration (self-declared by the user, never verified) ----
     licence: str | None = None             # STRAP_MCP_LICENCE: "licensed" | "trial"
@@ -70,6 +72,9 @@ class Config:
             dry_run=_flag(env.get("STRAP_MCP_DRY_RUN")),
             timeout_s=_int_or(env.get("STRAP_MCP_TIMEOUT_S"), 3600),
             idle_s=_int_or(env.get("STRAP_MCP_IDLE_S"), 180),
+            end_processes=env.get("STRAP_MCP_END_PROCESSES", "1").strip().lower()
+            not in {"0", "false", "no", "off"},
+            launch_from=(env.get("STRAP_MCP_LAUNCH_FROM") or "model").strip().lower(),
             delimiter=env.get("STRAP_MCP_DELIMITER", ","),
             licence=env.get("STRAP_MCP_LICENCE"),
         )
@@ -91,6 +96,14 @@ class Config:
         if not self.beamd_dir:
             self.beamd_dir = discover_beamd_dir()
 
+    def runner_options(self) -> dict[str, object]:
+        """Keyword arguments for the STBatch runner."""
+        launch_dir = None
+        if self.launch_from == "install" and self.stbatch_exe:
+            launch_dir = self.stbatch_exe.parent
+        return {"idle_s": self.idle_s, "end_processes": self.end_processes,
+                "launch_dir": launch_dir}
+
     @property
     def stbatch_available(self) -> bool:
         return bool(self.stbatch_exe and self.stbatch_exe.exists())
@@ -107,6 +120,8 @@ class Config:
             "dry_run": self.dry_run,
             "timeout_s": self.timeout_s,
             "idle_s": self.idle_s,
+            "end_processes": self.end_processes,
+            "launch_from": self.launch_from,
             "delimiter": self.delimiter,
             "licence_declared": _licence.declared_mode(self.licence),
             "licence_note": "self-declared by the user; this MCP never checks licences",

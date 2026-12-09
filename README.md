@@ -85,7 +85,9 @@ otherwise from a list of common folders (`C:\STRAP`, `C:\STRAP1`, `C:\ATIR`, …
 | `STRAP_MCP_READ_ONLY=1` | refuse every write and every STBatch run |
 | `STRAP_MCP_DRY_RUN=1` | write files but never execute STBatch; previews INI edits |
 | `STRAP_MCP_TIMEOUT_S` | max seconds per STBatch run (default 3600) |
-| `STRAP_MCP_IDLE_S` | no CPU or file activity this long → `stalled` (default 180) |
+| `STRAP_MCP_IDLE_S` | no file written this long → `stalled` (default 180) |
+| `STRAP_MCP_END_PROCESSES=0` | leave the run's STRAP processes open instead of ending them |
+| `STRAP_MCP_LAUNCH_FROM=install` | start STBatch in the STRAP folder (model via `DIR`) |
 
 ### How a run is judged
 
@@ -111,11 +113,16 @@ without LOADS needs `FORCEnnn.DAT` (otherwise the solver stops with IO-09).
 
 | status | meaning |
 |---|---|
-| `completed` | done; no error file, every REPORT output written, and with SOLVE a fresh `RESLTnnn.DAT` |
+| `completed` | done; no error file, every REPORT output written, and with SOLVE a fresh `RESLTnnn.DAT` (a solver window still open after the results is ended) |
 | `failed` | finished, but an `ERR*.LST` has text (shown cleaned in `error_text`), an output is missing, or SOLVE produced no `RESLTnnn.DAT` |
-| `stalled` | STRAP still open but idle for `STRAP_MCP_IDLE_S` — usually a message box; look at the screen |
+| `stalled` | no file written for `STRAP_MCP_IDLE_S` and no results; the run's own STRAP processes are ended (`ended_processes`) |
 | `timeout` | still busy after `STRAP_MCP_TIMEOUT_S` |
 | `refused` | not started: an input file is missing or a REPORT would open a file dialog |
+
+Progress is judged from files only: a solver window keeps using CPU while it
+waits. Only processes that did not exist before the run are ever ended. Every
+result lists `processes_seen` (which STRAP programs ran, when, CPU seconds) and
+`last_file_change_s`, so a stopped solution shows how far it got.
 
 `FORCEnnn.DAT`/`MATRXnnn.DAT` without `RESLTnnn.DAT` means the stiffness matrix
 was assembled but the solution did not finish — usually an unstable model.

@@ -61,7 +61,7 @@ def _models(folder: Path) -> set[int]:
 
 
 def _step(name: str, folder: Path, run: RunFile, exe: Path, timeout: int,
-          **runner: float) -> dict:
+          **runner: object) -> dict:
     run_path = folder / f"run_{name}.dat"
     run.write(run_path)
     before_models = _models(folder)
@@ -76,7 +76,8 @@ def _step(name: str, folder: Path, run: RunFile, exe: Path, timeout: int,
         "run_file": run.render(),
         **{k: summary[k] for k in ("status", "ok", "returncode", "seconds",
                                    "created_or_modified", "result_files", "missing_outputs",
-                                   "problems", "still_running", "phases")},
+                                   "problems", "still_running", "phases", "processes_seen",
+                                   "ended_processes", "last_file_change_s")},
         "error_files": result.error_text,
         "new_models": sorted(_models(folder) - before_models),
     }
@@ -112,7 +113,7 @@ def _check_output(step: dict, out: Path) -> None:
 
 
 def run_verification(exe: Path, workdir: Path, timeout: int = 600,
-                     include_error_case: bool = False, **runner: float) -> dict:
+                     include_error_case: bool = False, **runner: object) -> dict:
     """Run the Track B matrix in ``workdir`` (created fresh). Returns the report
     and writes ``verification_report.json`` there.
 
