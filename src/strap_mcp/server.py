@@ -174,7 +174,9 @@ def _workspace(model_dir: Path) -> Path:
 # --------------------------------------------------------------------------- #
 @server.tool(description="Report whether STRAP/STBatch/BeamD were found and the current safety settings.")
 def strap_health() -> dict:
-    return _cfg().status()
+    return {"version": __version__, **_cfg().status(),
+            "solve_tools": ["strap_run (STBatch)", "strap_solve_hosted (experimental, keeps the "
+                            "solver's parent window open)"]}
 
 
 @server.tool(description=(

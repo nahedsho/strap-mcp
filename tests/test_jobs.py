@@ -123,3 +123,9 @@ def test_dry_run_works_without_strap(monkeypatch):
         assert r["ok"] and r["dry_run"] and (folder / "run.dat").is_file()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
+
+
+def test_health_reports_version():
+    from strap_mcp import __version__
+    h = server.strap_health()
+    assert h["version"] == __version__ and "strap_solve_hosted" in " ".join(h["solve_tools"])
