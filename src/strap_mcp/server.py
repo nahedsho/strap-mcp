@@ -21,7 +21,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 from pydantic import ValidationError
 
-from . import __version__, licence
+from . import __version__, jobs, licence
 from .atirini import (
     COMMAND_SECTIONS,
     DOCUMENTED,
@@ -463,9 +463,20 @@ def strap_render_report(selection: str = "full", model_dir: str | None = None) -
     "(missing outputs or ERR*.LST - text included), stalled (nothing progressing: "
     "usually a STBatch message box waiting for a click - look at the screen), "
     "timeout, or refused (pre-check failed: missing input files or a dialog-opening "
-    "'*.ext' report). Needs a licence declaration; honours read_only/dry_run."
+    "'*.ext' report). Runs in the background: if not finished within wait_s it "
+    "returns status 'running' + job_id; continue with strap_job_status. One run at "
+    "a time. Needs a licence declaration; honours read_only/dry_run."
 ))
-def strap_run(run_file_text: str, model_dir: str | None = None) -> dict:
+def strap_run(run_file_text: str, model_dir: str | None = None, wait_s: float = 45) -> dict:
+    prepared = _prepare_run(run_file_text, model_dir)
+    if "run_path" not in prepared:
+        return prepared
+    return jobs.launch("strap_run", lambda: _run_now(prepared["run_path"], prepared["directory"]),
+                       wait_s)
+
+
+def _prepare_run(run_file_text: str, model_dir: str | None) -> dict:
+    """Gates + run file. Returns {run_path, directory} or the refusal / dry-run dict."""
     cfg = _cfg()
     directory = _resolve_dir(model_dir)
     if cfg.read_only:
@@ -478,6 +489,11 @@ def strap_run(run_file_text: str, model_dir: str | None = None) -> dict:
                 "to the install folder."
             ),
         }
+    busy = jobs.active()
+    if busy:
+        return {"ok": False, "status": "busy", "job_id": busy.id,
+                "error": f"STBatch job {busy.id} is still running; check it with "
+                         "strap_job_status before starting another run."}
 
     run_path = _workspace(directory) / "run.dat"
     run_path.write_text(run_file_text, encoding="ascii", newline="\r\n")
@@ -490,13 +506,31 @@ def strap_run(run_file_text: str, model_dir: str | None = None) -> dict:
     if needs:
         needs["run_file"] = str(run_path)
         return needs
+    return {"run_path": run_path, "directory": directory}
 
+
+def _run_now(run_path: Path, directory: Path) -> dict:
+    """Run STBatch and wait (called inside a background job)."""
+    cfg = _cfg()
     result = run_stbatch(run_path, cfg.stbatch_exe, cwd=directory, timeout_s=cfg.timeout_s,
                          idle_s=cfg.idle_s)
     summary = result.summary()
     # error_text holds only error files written by this run, not stale ones.
     summary["model_dir"] = str(directory)
     return summary
+
+
+@server.tool(description=(
+    "Result of a background STBatch job (strap_run, strap_solve_and_report, "
+    "strap_export, strap_verify_install). Waits up to wait_s; returns the final "
+    "result, or status 'running' with elapsed time and the STRAP processes still "
+    "open. Without job_id: the latest job."
+))
+def strap_job_status(job_id: str | None = None, wait_s: float = 45) -> dict:
+    job = jobs.get(job_id)
+    if job is None:
+        return {"ok": False, "error": f"no such job: {job_id}" if job_id else "no jobs yet"}
+    return jobs.wait(job, wait_s)
 
 
 @server.tool(description=(
@@ -512,6 +546,7 @@ def strap_solve_and_report(
     materials: str = "[]",
     cases_json: str = "[]",
     model_dir: str | None = None,
+    wait_s: float = 45,
 ) -> dict:
     directory = _resolve_dir(model_dir)
     cfg = _cfg()
@@ -537,14 +572,22 @@ def strap_solve_and_report(
         return {"ok": False, "error": "read_only mode enabled; nothing executed.",
                 "run_file": run_text}
 
-    outcome = strap_run(run_file_text=run_text, model_dir=str(directory))
-    outcome["geometry"] = geom["path"]
-    outcome["loads"] = loads["path"]
-    outcome["report"] = report["path"]
-    parsed = _try_parse_output(directory / "out.csv")
-    if parsed is not None:
-        outcome["parsed_sections"] = [s.heading for s in parsed.sections]
-    return outcome
+    prepared = _prepare_run(run_text, str(directory))
+    if "run_path" not in prepared:
+        return {**prepared, "geometry": geom.get("path"), "loads": loads.get("path"),
+                "report": report.get("path")}
+
+    def work() -> dict:
+        outcome = _run_now(prepared["run_path"], directory)
+        outcome["geometry"] = geom["path"]
+        outcome["loads"] = loads["path"]
+        outcome["report"] = report["path"]
+        parsed = _try_parse_output(directory / "out.csv")
+        if parsed is not None:
+            outcome["parsed_sections"] = [s.heading for s in parsed.sections]
+        return outcome
+
+    return jobs.launch("strap_solve_and_report", work, wait_s)
 
 
 @server.tool(description=(
@@ -963,7 +1006,7 @@ def _executor_gate(cfg: Config) -> dict | None:
     "file only."
 ))
 def strap_export(format: str, model: str = "CURRENT", output_name: str | None = None,
-                 model_dir: str | None = None) -> dict:
+                 model_dir: str | None = None, wait_s: float = 45) -> dict:
     cfg = _cfg()
     if cfg.read_only:
         return {"ok": False, "error": "read_only mode is enabled; refusing to export."}
@@ -976,10 +1019,17 @@ def strap_export(format: str, model: str = "CURRENT", output_name: str | None = 
         run, out_name = export_run_file(format, str(model), cfg.strap_dir, directory, output_name)
     except (OSError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
-    result = strap_run(run_file_text=run.render(), model_dir=str(directory))
-    result["output_file"] = str(directory / out_name)
-    result["output_exists"] = (directory / out_name).exists()
-    return result
+    prepared = _prepare_run(run.render(), str(directory))
+    if "run_path" not in prepared:
+        return prepared
+
+    def work() -> dict:
+        result = _run_now(prepared["run_path"], directory)
+        result["output_file"] = str(directory / out_name)
+        result["output_exists"] = (directory / out_name).exists()
+        return result
+
+    return jobs.launch("strap_export", work, wait_s)
 
 
 @server.tool(description=(
@@ -996,7 +1046,7 @@ def strap_export(format: str, model: str = "CURRENT", output_name: str | None = 
     "dialog-opening '*.ext' report form."
 ))
 def strap_verify_install(model_dir: str | None = None, timeout_s: int = 600,
-                         include_error_case: bool = False) -> dict:
+                         include_error_case: bool = False, wait_s: float = 45) -> dict:
     cfg = _cfg()
     refusal = _executor_gate(cfg)
     if refusal:
@@ -1004,12 +1054,16 @@ def strap_verify_install(model_dir: str | None = None, timeout_s: int = 600,
     if cfg.dry_run:
         return {"ok": False, "error": "dry_run is enabled; verification must execute STBatch."}
     directory = _workspace(_resolve_dir(model_dir))
-    try:
-        report = run_verification(cfg.stbatch_exe, directory, timeout_s,
-                                  include_error_case, idle_s=cfg.idle_s)
-        return {"ok": report["all_ok"], **report}
-    except OSError as exc:
-        return {"ok": False, "error": str(exc)}
+
+    def work() -> dict:
+        try:
+            report = run_verification(cfg.stbatch_exe, directory, timeout_s,
+                                      include_error_case, idle_s=cfg.idle_s)
+            return {"ok": report["all_ok"], **report}
+        except OSError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    return jobs.launch("strap_verify_install", work, wait_s)
 
 
 # --------------------------------------------------------------------------- #

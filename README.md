@@ -94,6 +94,14 @@ in other processes, its return code means nothing, and input errors open a
 message box that waits for a click. `strap_run` therefore waits until every
 STRAP process the run started has ended and the folder is quiet, then reports:
 
+STBatch is started detached from the MCP server's stdio (stdin/stdout/stderr
+are `NUL`), so it can never read from or block on the MCP protocol pipe. Runs
+happen in the background, one at a time: a tool that launches STBatch waits up
+to `wait_s` (default 45 s) and otherwise returns `status: "running"` with a
+`job_id`; `strap_job_status(job_id)` keeps waiting. A second run while one is
+active is refused with `status: "busy"`.
+
+
 | status | meaning |
 |---|---|
 | `completed` | done; no error file, every REPORT output written, and with SOLVE a fresh `RESLTnnn.DAT` |
@@ -114,7 +122,7 @@ model unstable and SOLVE gives no results. To copy or rebuild an existing model
 use `strap_geoin_to_geometry`, which replays its whole `GEOINnnn.DAT` (units and
 model type included) instead of re-typing lines.
 
-## Tools (28)
+## Tools (29)
 
 **Session & licence** — `strap_health`, `atir_confirm_licence`
 
@@ -124,6 +132,7 @@ model type included) instead of re-typing lines.
   shapes), releases, springs, block copies, member rotation, raw sections
 - `strap_render_loads`, `strap_render_run_file`, `strap_render_report`
 - `strap_run`, `strap_solve_and_report` — run STBatch (licence declaration)
+- `strap_job_status` — result of a background STBatch job
 - `strap_list_models` — model numbers and their files
 - `strap_read_geoin` — read a model's geometry command log (summary incl.
   units and model type; lines paged with `next_offset`)
