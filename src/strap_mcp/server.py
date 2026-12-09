@@ -36,8 +36,8 @@ from .autostrap import audit_dxf, parse_dxf
 from .config import Config
 from .cros import evaluate_shape, find_shape, read_catalog
 from .dxf2strap import Options as ConvertOptions
+from .dxf2strap import _scale_factor, suggest_roles
 from .dxf2strap import convert as convert_drawing
-from .dxf2strap import suggest_roles
 from .dxfgeom import read_drawing
 from .geoin import read_geoin
 from .geometry import (
@@ -483,7 +483,7 @@ def _prepare_run(run_file_text: str, model_dir: str | None) -> dict:
     directory = _resolve_dir(model_dir)
     if cfg.read_only:
         return {"ok": False, "error": "read_only mode is enabled; refusing to run STBatch."}
-    if not cfg.stbatch_available:
+    if not cfg.stbatch_available and not cfg.dry_run:     # dry run needs no STRAP
         return {
             "ok": False,
             "error": (
@@ -812,13 +812,15 @@ def cros_list_shapes(catalog_path: str | None = None) -> dict:
     "shape's dimension labels, e.g. {\"B\":200,\"H\":300,\"T1\":10,\"T2\":10}), "
     "runs CroSec's own checks plus geometry checks, and returns area, centroid, "
     "Ix/Iy/Ixy, principal moments and elastic moduli (units follow the inputs). "
-    "J is not computed. With strap_property_no, also returns a STRAP property "
-    "line (drawing y = beam local x2, so I3 = Ix and I2 = Iy)."
+    "J is not computed. With strap_property_no, also returns STRAP property "
+    "lines: 'UNITS <units>' (the dimensions' unit, default MM) + the property line "
+    "(drawing y = beam local x2, so I3 = Ix and I2 = Iy)."
 ))
 def cros_section_properties(shape: str, dims_json: str,
                             strap_property_no: int | None = None,
                             catalog_path: str | None = None,
-                            include_contours: bool = False) -> dict:
+                            include_contours: bool = False,
+                            units: str = "MM") -> dict:
     try:
         cat = read_catalog(_install_file("crosec.atr", catalog_path))
         result = evaluate_shape(find_shape(cat, shape), json.loads(dims_json))
@@ -828,12 +830,17 @@ def cros_section_properties(shape: str, dims_json: str,
         result.pop("contours", None)
     props = result.get("properties")
     if props and strap_property_no is not None:
-        result["strap_property_line"] = (
-            f"{strap_property_no}  A  {props['area']:.6g}  I2  {props['Iy']:.6g}  "
-            f"I3  {props['Ix']:.6g}")
+        line = (f"{strap_property_no}  A  {props['area']:.6g}  I2  {props['Iy']:.6g}  "
+                f"I3  {props['Ix']:.6g}")
+        result["strap_property_lines"] = [f"UNITS {units.upper()}", line]
+        result["strap_property_line"] = line
         result["strap_property_note"] = (
-            "Use under / PROPERTY DEFINITION (raw property). Assumes the section "
-            "height (drawing y) is the beam's local x2 axis. J is omitted.")
+            f"Values are in the units of the dimensions ({units.upper()}): put both lines "
+            "under / PROPERTY DEFINITION - the UNITS line sets the length unit for the "
+            "property (as STRAP writes 'UNITS CM'); without it the numbers are read in "
+            "the model units. A/I2/I3 is the space-frame form; for a plane grid STRAP "
+            "documents 'A .. INERT .. J ..'. Assumes the section height (drawing y) is the "
+            "beam's local x2 axis. J is omitted.")
     return result
 
 
@@ -957,7 +964,12 @@ def autostrap_read_drawing(path: str) -> dict:
         dwg = read_drawing(licence.guard_path(path))
     except (OSError, RuntimeError, licence.ProtectedFileError) as exc:
         return {"error": str(exc)}
-    return {**dwg.summary(), "suggested_roles": suggest_roles(dwg.layers)}
+    summary = dwg.summary()
+    unit_warnings: list[str] = []
+    _scale_factor(dwg, None, unit_warnings)          # same plausibility check as convert
+    summary["warnings"] = list(summary.get("warnings", [])) + unit_warnings
+    summary["extent_note"] = "extent is in drawing units; metres = extent x metres_per_unit"
+    return {**summary, "suggested_roles": suggest_roles(dwg.layers)}
 
 
 @server.tool(description=(

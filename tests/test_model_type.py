@@ -110,3 +110,22 @@ def test_solve_and_report_names_the_bad_field():
 def test_stop_job_with_nothing_running():
     r = server.strap_stop_job()
     assert r["ok"] and r["stopped"] == []
+
+
+def test_cros_property_lines_carry_units():
+    """Local MCP test: the A/I2/I3 numbers are in the dimensions' unit (mm) and
+    were returned without one - wrong by 1e6..1e12 in a model in metres."""
+    import json
+    import os
+
+    home = os.environ.get("STRAP_CATALOG_DIR") or os.environ.get("STRAP_HOME")
+    catalog = Path(home or ".") / "crosec.atr"
+    if not home or not catalog.is_file():
+        pytest.skip("set STRAP_CATALOG_DIR (or STRAP_HOME) to a folder with crosec.atr")
+    r = server.cros_section_properties("I section", json.dumps(
+        {"Bf": 150, "B": 7.1, "Tf": 10.7, "H": 300}), 5, str(catalog))
+    assert r["strap_property_lines"][0] == "UNITS MM"
+    assert r["strap_property_lines"][1].startswith("5  A  5188.06")
+    r = server.cros_section_properties("I section", json.dumps(
+        {"Bf": 15, "B": 0.71, "Tf": 1.07, "H": 30}), 5, str(catalog), units="cm")
+    assert r["strap_property_lines"][0] == "UNITS CM"

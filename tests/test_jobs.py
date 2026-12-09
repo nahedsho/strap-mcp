@@ -109,3 +109,17 @@ def test_stop_job_ends_only_our_processes(slow_install, monkeypatch):
     assert stopped["stopped"] and all(s["stopped"] for s in stopped["stopped"])
     final = server.strap_job_status(job_id=first["job_id"], wait_s=60)
     assert final["status"] == "failed" and "out.csv" in final["missing_outputs"]
+
+
+def test_dry_run_works_without_strap(monkeypatch):
+    """Local testing on a machine without STRAP: the run file is written, nothing runs."""
+    folder = TMP / "dry"
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        monkeypatch.setenv("STRAP_MCP_DRY_RUN", "1")
+        monkeypatch.delenv("STRAP_HOME", raising=False)
+        monkeypatch.setattr(server.Config, "_discover", lambda self: None)
+        r = server.strap_run(run_file_text="MODEL 1\nEND\n", model_dir=str(folder))
+        assert r["ok"] and r["dry_run"] and (folder / "run.dat").is_file()
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
