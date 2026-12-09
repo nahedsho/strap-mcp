@@ -45,6 +45,11 @@ def is_header_command(canonical: str) -> bool:
     return canonical.split(" ")[0].startswith(_HEADER_COMMANDS)
 
 
+def _is_model_line(line: str) -> bool:
+    words = line.upper().split()
+    return len(words) == 2 and words[0] == "MODEL"
+
+
 def canonical_header(header: str) -> str:
     name = " ".join(header.lstrip("/").split()).upper()
     if name.split(" ")[0] == "UNITS":
@@ -114,6 +119,32 @@ class GeoinFile:
             "generated_joint_lines": sum(1 for ln in joints if " TO " in f" {ln.upper()} "),
             "member_lines": len(self.lines_for("MEMBER INCIDENCES")),
         }
+
+    def replay(self) -> str:
+        """A REPLACE batch geometry file that rebuilds the model. The model type
+        goes into the first ``/ JOINT COORDINATES`` section, right after its
+        ``COORD`` line (laptop: accepted there; before any header it is an
+        ILLEGAL HEADER). Sections left with only a ``COORD`` line are dropped."""
+        model = self.model_type
+        parts = ["REPLACE"]
+        placed = False
+        for s in self.nonempty():
+            lines = [ln for ln in s.lines if not _is_model_line(ln)]
+            if s.canonical == "JOINT COORDINATES":
+                if all(ln.upper().startswith("COORD") for ln in lines):
+                    if not placed and model:
+                        parts += [s.header, *lines, f"MODEL {model}"]
+                        placed = True
+                    continue
+                if not placed and model:
+                    at = 1 if lines[0].upper().startswith("COORD") else 0
+                    lines = lines[:at] + [f"MODEL {model}"] + lines[at:]
+                    placed = True
+            elif not lines and not is_header_command(s.canonical):
+                continue
+            parts.append(s.header)
+            parts.extend(lines)
+        return "\n".join(parts) + "\n"
 
     def render(self, mode: str | None = None) -> str:
         """Normalised text: no comments, no empty sections, CRLF-agnostic.

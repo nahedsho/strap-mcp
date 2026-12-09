@@ -49,8 +49,11 @@ for l in lines:
                 total, axis = -float(w[1]), 3
     elif t[0] == "SOLVE":
         (folder / f"FORCE{model:03d}.DAT").write_bytes(b"f")
-        (folder / f"RESLT{model:03d}.DAT").write_bytes(b"results")
+        (folder / f"RESLT{model:03d}.DAT").write_text(f"{total} {axis}")
     elif t[0] == "REPORT":
+        reslt = folder / f"RESLT{model:03d}.DAT"     # reports read the solved results
+        if reslt.exists():
+            total, axis = float(reslt.read_text().split()[0]), int(reslt.read_text().split()[1])
         share = total / 2 * (0.5 if os.environ.get("FAKE_WRONG") else 1)
         cols = ["0"] * 6
         cols[axis - 1] = str(share)
@@ -167,6 +170,9 @@ def test_tools_gated_by_licence(fake_install, monkeypatch):
     licence.declare("trial")
     r = server.strap_verify_install(model_dir=str(work))
     assert r["ok"] and r["answers"]["model_new_number"] == 1 and r["answers"]["b1_ok"]
+    r = server.strap_export("staad", "1", model_dir=str(work))
+    assert r["status"] == "refused" and "GEOM001.DAT not found" in r["problems"][0]
+    (work / "GEOM001.DAT").write_bytes(b"geometry")           # model 1 in this folder
     r = server.strap_export("staad", "1", model_dir=str(work))
     assert r["status"] == "completed" and r["output_exists"]
     assert r["output_file"].endswith("model_1.std")

@@ -15,7 +15,14 @@ from pathlib import Path
 
 import pytest
 
-from strap_mcp.stbatch import list_processes, parse_run_file, preflight, run_stbatch
+from strap_mcp.stbatch import (
+    list_processes,
+    parse_run_file,
+    preflight,
+    run_solve_then_reports,
+    run_stbatch,
+    split_solve_and_reports,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows process behaviour")
 
@@ -156,3 +163,69 @@ def test_refused_before_launch():
 
 
 _BASELINE = set(list_processes(WATCH))
+
+
+# Real STBatch (laptop): SOLVE starts the solver and STBatch goes straight on to
+# REPORT, so a report in the same run file is written before the results exist.
+RACY = r'''
+import subprocess, sys
+from pathlib import Path
+run = Path(sys.argv[1]); folder = run.parent
+solver = Path(__file__).with_name("solver2.py")
+for line in run.read_text().splitlines():
+    t = line.split()
+    if not t:
+        continue
+    if t[0] == "MODEL" and t[1] == "NEW":
+        (folder / "GEOM001.DAT").write_bytes(b"g")
+    elif t[0] == "SOLVE":
+        subprocess.Popen([sys.executable, str(solver), str(folder)],
+                         creationflags=subprocess.DETACHED_PROCESS)
+    elif t[0] == "REPORT":
+        has = (folder / "RESLT001.DAT").exists()
+        (folder / t[2]).write_text(f"NODES\n1 , 0 , 0\nresults={has}\n")
+'''
+SOLVER2 = r'''
+import sys, time
+from pathlib import Path
+time.sleep(2)
+(Path(sys.argv[1]) / "RESLT001.DAT").write_bytes(b"r")
+'''
+
+
+def test_report_runs_after_the_solution():
+    exe = _install("racy", RACY, {"solver2.py": SOLVER2})
+    run = _model("racy", "MODEL NEW T\nGEOM g.dat\nSOLVE\nREPORT g.dat out.csv\nEND\n")
+    r = run_solve_then_reports(run, exe, cwd=run.parent, **FAST)
+    assert r.status == "completed" and r.ok, r.summary()
+    assert (run.parent / "out.csv").read_text().endswith("results=True\n")
+    assert [p["status"] for p in r.phases] == ["completed", "completed"]
+    assert (run.parent / "run_report.dat").read_text().splitlines()[0] == "MODEL 1"
+    assert r.result_files == ["RESLT001.DAT"]
+
+
+def test_split_run_file():
+    first, second = split_solve_and_reports(
+        "MODEL 3 DIR C:\\m\nLOADS\nSOLVE\nREPORT a.rpt a.csv\nREPORT b.rpt b.csv\nEND\n")
+    assert first == "MODEL 3 DIR C:\\m\nLOADS\nSOLVE\nEND\n"
+    assert second == "{model}\nREPORT a.rpt a.csv\nREPORT b.rpt b.csv\nEND\n"
+    assert split_solve_and_reports("MODEL 1\nREPORT a b\nEND\n")[1] is None
+
+
+def test_existing_model_needs_its_files():
+    TMP.mkdir(exist_ok=True)
+    folder = TMP / "copy"
+    folder.mkdir()
+    plan = parse_run_file("MODEL 1\nSOLVE\nEND\n")
+    assert "GEOM001.DAT not found" in preflight(plan, folder)[0]
+    (folder / "GEOM001.DAT").write_bytes(b"g")
+    assert "FORCE001.DAT" in preflight(plan, folder)[0]           # laptop: IO-09
+    assert preflight(parse_run_file("MODEL 1\nLOADS\nSOLVE\nEND\n"), folder) == []
+
+
+def test_single_call_reproduces_the_laptop_race():
+    """Guard for the fake itself: without the split the report has no results."""
+    exe = _install("racy1", RACY, {"solver2.py": SOLVER2})
+    run = _model("racy1", "MODEL NEW T\nGEOM g.dat\nSOLVE\nREPORT g.dat out.csv\nEND\n")
+    run_stbatch(run, exe, cwd=run.parent, **FAST)
+    assert (run.parent / "out.csv").read_text().endswith("results=False\n")

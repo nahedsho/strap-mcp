@@ -63,7 +63,7 @@ from .loads import (
 )
 from .report import ReportTemplate, full_model_template
 from .results import parse_report
-from .stbatch import ReportSpec, RunFile, run_stbatch
+from .stbatch import ReportSpec, RunFile, run_solve_then_reports, stop_live
 from .steeltab import (
     SHAPE_CODES,
     ColdFormedShape,
@@ -280,7 +280,7 @@ def strap_geoin_to_geometry(path: str | None = None, model: int | None = None,
         return {"ok": False, "error": str(exc)}
     except OSError as exc:
         return {"ok": False, "error": str(exc), "path": str(target)}
-    text = geo.render(mode="REPLACE")
+    text = geo.replay()
     out_path = _workspace(_resolve_dir(output_dir or model_dir)) / output_name
     written = _write_generated(out_path, text)
     result = {"ok": True, "source": str(target), "path": str(out_path), "written": written,
@@ -463,7 +463,9 @@ def strap_render_report(selection: str = "full", model_dir: str | None = None) -
     "(missing outputs or ERR*.LST - text included), stalled (nothing progressing: "
     "usually a STBatch message box waiting for a click - look at the screen), "
     "timeout, or refused (pre-check failed: missing input files or a dialog-opening "
-    "'*.ext' report). Runs in the background: if not finished within wait_s it "
+    "'*.ext' report). REPORT lines after SOLVE are run as a second STBatch call "
+    "once the solution has finished (STBatch would start them while the solver is "
+    "still running). Runs in the background: if not finished within wait_s it "
     "returns status 'running' + job_id; continue with strap_job_status. One run at "
     "a time. Needs a licence declaration; honours read_only/dry_run."
 ))
@@ -512,8 +514,8 @@ def _prepare_run(run_file_text: str, model_dir: str | None) -> dict:
 def _run_now(run_path: Path, directory: Path) -> dict:
     """Run STBatch and wait (called inside a background job)."""
     cfg = _cfg()
-    result = run_stbatch(run_path, cfg.stbatch_exe, cwd=directory, timeout_s=cfg.timeout_s,
-                         idle_s=cfg.idle_s)
+    result = run_solve_then_reports(run_path, cfg.stbatch_exe, cwd=directory,
+                                    timeout_s=cfg.timeout_s, idle_s=cfg.idle_s)
     summary = result.summary()
     # error_text holds only error files written by this run, not stale ones.
     summary["model_dir"] = str(directory)
@@ -534,28 +536,53 @@ def strap_job_status(job_id: str | None = None, wait_s: float = 45) -> dict:
 
 
 @server.tool(description=(
-    "End-to-end: render geometry + loads + run file + report, run STBatch, and "
-    "return parsed report sections. The highest-level convenience tool."
+    "Stop the STRAP processes that the running (or stalled) STBatch job of this MCP "
+    "started - nothing else. Use it only when the user agrees, e.g. after a "
+    "'stalled' result: a STRAP message box may hold the error text, so ask the user "
+    "to read it first. Unsaved work in those processes is lost."
 ))
+def strap_stop_job() -> dict:
+    stopped = stop_live()
+    if not stopped:
+        return {"ok": True, "stopped": [], "note": "no STRAP process of this MCP is running"}
+    return {"ok": all(s["stopped"] for s in stopped), "stopped": stopped}
+
+
+@server.tool(description=(
+    "End-to-end: render geometry + loads + run file + report, run STBatch (solve, "
+    "then the report once the solution has finished), and return parsed report "
+    "sections. Same item fields as strap_render_geometry / strap_render_loads; "
+    "set model_type='GRID' for slabs and grids. Errors name the bad field."
+))
+@_friendly
 def strap_solve_and_report(
     mode: str = "REPLACE",
     title: str | None = None,
-    joints: str = "[]",
-    members: str = "[]",
-    restraints: str = "[]",
-    materials: str = "[]",
-    cases_json: str = "[]",
+    joints: JsonList = None,
+    members: JsonList = None,
+    restraints: JsonList = None,
+    materials: JsonList = None,
+    cases_json: JsonList = None,
     model_dir: str | None = None,
     wait_s: float = 45,
+    coord2d: bool = False,
+    model_type: str | None = None,
+    properties: JsonList = None,
+    property_groups: JsonList = None,
 ) -> dict:
     directory = _resolve_dir(model_dir)
     cfg = _cfg()
 
     geom = strap_render_geometry(
-        mode=mode, joints=joints, members=members,
-        restraints=restraints, materials=materials, model_dir=str(directory),
+        mode=mode, coord2d=coord2d, model_type=model_type, joints=joints, members=members,
+        restraints=restraints, materials=materials, properties=properties,
+        property_groups=property_groups, model_dir=str(directory),
     )
+    if "path" not in geom:
+        return {"ok": False, "stage": "geometry", "error": geom.get("error", str(geom))}
     loads = strap_render_loads(cases_json=cases_json, model_dir=str(directory))
+    if "path" not in loads:
+        return {"ok": False, "stage": "loads", "error": loads.get("error", str(loads))}
     report = strap_render_report(selection="full", model_dir=str(directory))
 
     run = RunFile(

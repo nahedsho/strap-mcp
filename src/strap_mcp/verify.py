@@ -26,7 +26,7 @@ from importlib import resources
 from pathlib import Path
 
 from .results import parse_report
-from .stbatch import ReportSpec, RunFile, run_stbatch
+from .stbatch import ReportSpec, RunFile, run_solve_then_reports
 
 KIT_FILES = ("frame2d.geom", "frame2d.loads", "frame2d.report", "bad.geom", "add.geom",
              "grid.geom", "grid.loads")
@@ -66,7 +66,7 @@ def _step(name: str, folder: Path, run: RunFile, exe: Path, timeout: int,
     run.write(run_path)
     before_models = _models(folder)
     try:
-        result = run_stbatch(run_path, exe, cwd=folder, timeout_s=timeout, **runner)
+        result = run_solve_then_reports(run_path, exe, cwd=folder, timeout_s=timeout, **runner)
     except Exception as exc:                      # launch failures
         return {"step": name, "status": "error", "ok": False,
                 "error": f"{type(exc).__name__}: {exc}"}
@@ -76,10 +76,9 @@ def _step(name: str, folder: Path, run: RunFile, exe: Path, timeout: int,
         "run_file": run.render(),
         **{k: summary[k] for k in ("status", "ok", "returncode", "seconds",
                                    "created_or_modified", "result_files", "missing_outputs",
-                                   "problems", "still_running")},
+                                   "problems", "still_running", "phases")},
         "error_files": result.error_text,
         "new_models": sorted(_models(folder) - before_models),
-        "stdout_tail": str(summary["stdout_tail"])[-500:],
     }
 
 
