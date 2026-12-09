@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import BaseModel
+from .lenient import Lenient
 
 # --- Documented section headers ----------------------------------------------
 # Canonical *batch-file* headers (what STBatch's ``GEOM`` file reads), from the
@@ -42,8 +42,10 @@ DOF = ("X1", "X2", "X3", "X4", "X5", "X6")
 
 
 # --- Typed input models -------------------------------------------------------
-class Joint(BaseModel):
+class Joint(Lenient):
     """A single node: ``no  x  y  z``."""
+
+    ALIASES = {"no": ("n", "id", "node", "number", "joint")}
 
     no: int
     x: float
@@ -51,8 +53,13 @@ class Joint(BaseModel):
     z: float = 0.0
 
 
-class Member(BaseModel):
+class Member(Lenient):
     """A beam incidence: ``no  ja  jb  [JC jc]  [ANGLE a]``."""
+
+    ALIASES = {"no": ("n", "id", "number", "beam", "member"),
+               "ja": ("n1", "start", "i", "node_a", "a"),
+               "jb": ("n2", "end", "j", "node_b", "b"),
+               "angle": ("beta",)}
 
     no: int
     ja: int
@@ -61,25 +68,29 @@ class Member(BaseModel):
     angle: float | None = None     # beta angle
 
 
-class Restraint(BaseModel):
+class Restraint(Lenient):
     """A restraint: ``X1 X2 X6  node1 node2 ...``.
 
     ``nodes`` may mix integers and range strings like ``"1 TO 7"``.
     """
 
+    ALIASES = {"codes": ("dofs", "dof", "fixed"), "nodes": ("node", "joints", "list")}
+
     codes: list[str] = ["X1", "X2", "X3"]
     nodes: list[int | str] = []
 
 
-class Spring(BaseModel):
+class Spring(Lenient):
     """A node spring: ``S3  stiffness  node1 ...``."""
+
+    ALIASES = {"nodes": ("node", "joints", "list"), "stiffness": ("k", "value")}
 
     direction: int = 3             # 1..6 -> S1..S6
     stiffness: float = 0.0
     nodes: list[int | str] = []
 
 
-class Material(BaseModel):
+class Material(Lenient):
     """A material: a named reference (``/ MATERIALS TABLE``) or a user-defined
     material (``/ MATERIAL`` + ``VALUE ...``) when ``e`` is given."""
 
@@ -90,13 +101,15 @@ class Material(BaseModel):
     temp: float | None = None
 
 
-class Property(BaseModel):
+class Property(Lenient):
     """A section definition line in ``/ PROPERTIES TABLE``.
 
     One of ``kind`` shapes applies:
     ``RECT``/``PIPE`` (computed), ``TAB`` (steel table), ``THICK`` (plate),
     ``A`` (explicit area/inertia), or ``raw`` (full line).
     """
+
+    ALIASES = {"no": ("n", "id", "number", "group")}
 
     no: int
     kind: str = "RECT"
@@ -136,10 +149,12 @@ COMP_SHAPES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 _ROTATABLE = frozenset({"T", "I", "U"})
 
 
-class Copy(BaseModel):
+class Copy(Lenient):
     """A translated block copy under ``/ DUPLICATE A BLOCK``:
     ``COPY n1 TO x1 x2 x3 ELEM inc NODE ninc LIST ...`` (or ``TO N n2`` to land
     the reference node on an existing node)."""
+
+    ALIASES = {"nodes": ("list", "node")}
 
     ref_node: int
     to: tuple[float, float, float] | None = None
@@ -149,8 +164,10 @@ class Copy(BaseModel):
     nodes: list[int | str]
 
 
-class Release(BaseModel):
+class Release(Lenient):
     """A beam end release: ``MA MB  m1 m2 ...``."""
+
+    ALIASES = {"members": ("member", "beams", "list")}
 
     ends: list[str] = ["MA", "MB"]
     members: list[int | str] = []
@@ -219,6 +236,18 @@ def material_value_line(name: str, e: float, density: float | None = None,
     if temp is not None:
         s += f"  TEMP  {_n(temp)}"
     return s
+
+
+#: Model types seen in STRAP's own GEOIN log (``MODEL GRID`` under
+#: ``/ JOINT COORDINATES``). Others are passed through but flagged as unverified.
+VERIFIED_MODEL_TYPES = frozenset({"GRID"})
+
+
+def model_type_line(model_type: str) -> str:
+    word = model_type.strip().upper()
+    if not word.isalpha():
+        raise ValueError(f"model_type must be one word such as GRID, got {model_type!r}")
+    return f"MODEL {word}"
 
 
 def property_line(p: Property) -> str:
@@ -325,14 +354,18 @@ class GeometryFile:
     add_raw = section  # alias for clarity
 
     # --- typed convenience ----------------------------------------------------
-    def add_joints(self, joints: list[Joint], coord2d: bool = False) -> GeometryFile:
+    def add_joints(self, joints: list[Joint], coord2d: bool = False,
+                   model_type: str | None = None) -> GeometryFile:
         """Add joints under ``/ JOINT COORDINATES``. With ``coord2d=True`` a
         ``COORD 2`` line is emitted first so STRAP expects two coordinates per
-        node instead of three."""
+        node instead of three. ``model_type`` (e.g. ``GRID``) adds the
+        ``MODEL GRID`` line STRAP itself logs there; without it a REPLACE file is
+        read as a space model."""
         lines = [joint_line(j, coord2d=coord2d) for j in joints]
-        if coord2d:
-            lines.insert(0, COORD_2D)
-        return self.section(JOINT_COORDINATES, lines)
+        head = [COORD_2D] if coord2d else []
+        if model_type:
+            head.append(model_type_line(model_type))
+        return self.section(JOINT_COORDINATES, head + lines)
 
     def add_members(self, members: list[Member]) -> GeometryFile:
         return self.section(MEMBER_INCIDENCES, [member_line(m) for m in members])

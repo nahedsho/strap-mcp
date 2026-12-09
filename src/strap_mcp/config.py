@@ -44,6 +44,7 @@ class Config:
     read_only: bool = False                # refuse any MODEL NEW / SOLVE / write
     dry_run: bool = False                  # generate files but never execute STBatch
     timeout_s: int = 3600                  # max wall-clock for a STBatch invocation
+    idle_s: int = 180                      # no CPU/file progress this long -> 'stalled'
 
     # --- licence declaration (self-declared by the user, never verified) ----
     licence: str | None = None             # STRAP_MCP_LICENCE: "licensed" | "trial"
@@ -68,6 +69,7 @@ class Config:
             read_only=_flag(env.get("STRAP_MCP_READ_ONLY")),
             dry_run=_flag(env.get("STRAP_MCP_DRY_RUN")),
             timeout_s=_int_or(env.get("STRAP_MCP_TIMEOUT_S"), 3600),
+            idle_s=_int_or(env.get("STRAP_MCP_IDLE_S"), 180),
             delimiter=env.get("STRAP_MCP_DELIMITER", ","),
             licence=env.get("STRAP_MCP_LICENCE"),
         )
@@ -104,6 +106,7 @@ class Config:
             "read_only": self.read_only,
             "dry_run": self.dry_run,
             "timeout_s": self.timeout_s,
+            "idle_s": self.idle_s,
             "delimiter": self.delimiter,
             "licence_declared": _licence.declared_mode(self.licence),
             "licence_note": "self-declared by the user; this MCP never checks licences",

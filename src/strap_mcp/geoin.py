@@ -36,8 +36,19 @@ _CANONICAL: dict[str, str] = {
 }
 
 
+#: Header lines that are complete commands without a body ("/ Units M Ton").
+#: They must survive a replay: dropping UNITS silently rescales the model.
+_HEADER_COMMANDS = ("UNITS", "COORD")
+
+
+def is_header_command(canonical: str) -> bool:
+    return canonical.split(" ")[0].startswith(_HEADER_COMMANDS)
+
+
 def canonical_header(header: str) -> str:
     name = " ".join(header.lstrip("/").split()).upper()
+    if name.split(" ")[0] == "UNITS":
+        return "UNITS"
     return _CANONICAL.get(name, name)
 
 
@@ -55,7 +66,17 @@ class GeoinFile:
     comments: int = 0
 
     def nonempty(self) -> list[Section]:
-        return [s for s in self.sections if s.lines]
+        """Sections with lines, plus body-less header commands such as UNITS."""
+        return [s for s in self.sections if s.lines or is_header_command(s.canonical)]
+
+    @property
+    def units(self) -> str | None:
+        """Last ``/ UNITS force length`` header (as written), or None."""
+        found = None
+        for s in self.sections:
+            if s.canonical == "UNITS":
+                found = s.header.lstrip("/").strip()
+        return found
 
     def header_counts(self) -> dict[str, int]:
         return dict(Counter(s.canonical for s in self.nonempty()))
@@ -67,10 +88,24 @@ class GeoinFile:
                 out.extend(s.lines)
         return out
 
+    @property
+    def model_type(self) -> str | None:
+        """Last ``MODEL GRID``-style line under ``/ JOINT COORDINATES`` (STRAP logs a
+        model-type change there). None = never changed; a REPLACE file without it
+        is read as a space model."""
+        found = None
+        for ln in self.lines_for("JOINT COORDINATES"):
+            words = ln.upper().split()
+            if len(words) == 2 and words[0] == "MODEL":
+                found = words[1]
+        return found
+
     def summary(self) -> dict:
         joints = self.lines_for("JOINT COORDINATES")
         return {
             "mode": self.mode,
+            "model_type": self.model_type,
+            "units": self.units,
             "sections": len(self.nonempty()),
             "empty_headers": len(self.sections) - len(self.nonempty()),
             "comment_lines": self.comments,
@@ -80,9 +115,11 @@ class GeoinFile:
             "member_lines": len(self.lines_for("MEMBER INCIDENCES")),
         }
 
-    def render(self) -> str:
-        """Normalised text: no comments, no empty sections, CRLF-agnostic."""
-        parts = [self.mode]
+    def render(self, mode: str | None = None) -> str:
+        """Normalised text: no comments, no empty sections, CRLF-agnostic.
+        ``mode="REPLACE"`` gives a batch geometry file that rebuilds the model
+        (a GEOIN log starts with IGNORE, which batch files must not use)."""
+        parts = [mode or self.mode]
         for s in self.nonempty():
             parts.append(s.header)
             parts.extend(s.lines)
@@ -108,8 +145,11 @@ def parse_geoin(text: str) -> GeoinFile:
                 mode = line.upper()
                 continue
         if line.startswith("/"):
-            header = "/ " + " ".join(line.lstrip("/").split()).upper()
-            current = Section(header=header, canonical=canonical_header(line))
+            canonical = canonical_header(line)
+            words = " ".join(line.lstrip("/").split())
+            # keep the original spelling of header commands ("/ Units M Ton")
+            header = "/ " + (words if is_header_command(canonical) else words.upper())
+            current = Section(header=header, canonical=canonical)
             sections.append(current)
             continue
         if current is None:
