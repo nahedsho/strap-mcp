@@ -102,7 +102,7 @@ def pressure_line(p: Pressure) -> str:
     if p.direction:
         parts.append(p.direction)
         if p.global_axis:
-            parts.append("GLOB")
+            parts.append("GL")      # as STRAP writes it ("FX3P GL -1.1 E ..."); accepted live
     parts.append(_n(p.magnitude))
     parts.append("EL")
     parts.extend(str(e) for e in p.elements)

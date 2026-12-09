@@ -7,6 +7,7 @@ The fakes are Python scripts, so the watched process name is python.exe;
 processes that already existed (this test run) are ignored by the runner.
 """
 
+import os
 import shutil
 import subprocess
 import sys
@@ -305,27 +306,31 @@ MSGBOX = r'''
 import ctypes, sys
 from pathlib import Path
 (Path(sys.argv[1]).parent / "MATRX001.DAT").write_bytes(b"m")
-ctypes.windll.user32.MessageBoxW(0, "Unit 4=FORCE001.DAT  IO-09 No such file",
-                                 "STRAP solver - probe", 0x10)
+ctypes.windll.user32.MessageBoxW(0, "[strap-mcp test window, not a STRAP error] Unit 4=FORCE001.DAT  IO-09 No such file",
+                                 "strap-mcp TEST (not STRAP) - probe", 0x10)
 '''
 
 
+@pytest.mark.skipif(not os.environ.get("STRAP_MCP_GUI_TESTS"),
+                    reason="opens visible windows; set STRAP_MCP_GUI_TESTS=1")
 def test_stall_captures_window_text_and_screenshot_before_ending():
     exe = _install("msg", MSGBOX)
     run = _model("msg", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
     r = run_stbatch(run, exe, cwd=run.parent, idle_s=600, **FAST)
     assert r.status == "stalled" and r.stall_kind == "message_box", r.summary()
     assert r.seconds < 20                                   # not after idle_s
-    first = [e for e in r.timeline if e.get("title") == "STRAP solver - probe"]
+    first = [e for e in r.timeline if e.get("title") == "strap-mcp TEST (not STRAP) - probe"]
     assert first and first[0]["t_s"] < 5 and Path(first[0]["screenshot"]).is_file()
-    box = [w for w in r.windows if w.get("title") == "STRAP solver - probe"]
+    box = [w for w in r.windows if w.get("title") == "strap-mcp TEST (not STRAP) - probe"]
     assert box and "IO-09 No such file" in "\n".join(box[0]["texts"])
     shot = Path(box[0]["screenshot"])
     assert shot.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" and shot.parent == run.parent
-    assert "IO-09" in r.error_text["window: STRAP solver - probe"]
+    assert "IO-09" in r.error_text["window: strap-mcp TEST (not STRAP) - probe"]
     assert r.ended_processes and "message box is waiting" in r.problems[0]
 
 
+@pytest.mark.skipif(not os.environ.get("STRAP_MCP_GUI_TESTS"),
+                    reason="opens visible windows; set STRAP_MCP_GUI_TESTS=1")
 def test_capture_can_be_switched_off():
     exe = _install("msg_off", MSGBOX)
     run = _model("msg_off", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
@@ -343,14 +348,7 @@ def test_assembly_progress_from_the_laptop_window():
     assert assembly_progress([{"title": "x", "texts": ["OK"]}]) is None
 
 
-# Laptop: the solver window shows "Creating matrix ... N out of N", then idles.
-IDLE_WINDOW = r'''
-import ctypes, sys, time
-from pathlib import Path
-(Path(sys.argv[1]).parent / "MATRX001.DAT").write_bytes(b"m")
-ctypes.windll.user32.MessageBoxW(0, "Creating matrix d.o.f 3689 out of 3689",
-                                 "STRAP solver - idle", 0x40)
-'''
+
 
 
 def test_idle_processes_stop_after_idle_quick_not_idle_s():
@@ -368,20 +366,22 @@ import sys, time, tkinter
 from pathlib import Path
 (Path(sys.argv[1]).parent / "MATRX001.DAT").write_bytes(b"m")
 root = tkinter.Tk()
-root.title("STRAP solver - frozen")
+root.title("strap-mcp TEST (not STRAP) - frozen")
 tkinter.Label(root, text="Creating matrix d.o.f 3689 out of 3689").pack()
 root.update()
 time.sleep(600)                       # blocked: no messages processed any more
 '''
 
 
+@pytest.mark.skipif(not os.environ.get("STRAP_MCP_GUI_TESTS"),
+                    reason="opens visible windows; set STRAP_MCP_GUI_TESTS=1")
 def test_frozen_window_is_reported_with_process_details():
     pytest.importorskip("tkinter")
     exe = _install("frozen", FROZEN)
     run = _model("frozen", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
     r = run_stbatch(run, exe, cwd=run.parent, idle_s=600, idle_quick_s=12, **FAST)
     assert r.status == "stalled" and r.stall_kind == "waiting_for_input", r.summary()
-    win = [w for w in r.windows if w.get("title") == "STRAP solver - frozen"]
+    win = [w for w in r.windows if w.get("title") == "strap-mcp TEST (not STRAP) - frozen"]
     assert win and win[0]["responding"] is False and "not responding" in win[0]["note"]
     assert win[0]["screenshot_method"] == "screen"
     solver = [d for d in r.process_details if "fake.py" in " ".join(d.get("cmdline", []))]

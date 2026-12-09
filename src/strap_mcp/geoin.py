@@ -214,7 +214,7 @@ def expand_joints(geo: GeoinFile) -> tuple[dict[int, tuple[float, float, float]]
     for line in geo.lines_for("JOINT COORDINATES"):
         text = line.strip()
         up = text.upper()
-        if up.startswith("COORD"):
+        if up.startswith("COORD") or _is_model_line(text):     # not node commands
             continue
         m = _SINGLE.match(text)
         if m:
