@@ -288,9 +288,14 @@ def run_stbatch(
 
     before = _snapshot(directory, run_file.name)
     before_pids = set(list_processes(watch))
+    # Fully detached from the MCP server's stdio: when run under an MCP client,
+    # stdin is the protocol pipe. An inherited stdin/stdout lets STBatch or the
+    # solver it starts block on that pipe (seen: solver frozen at "Creating
+    # matrix d.o.f N out of N"). STBatch is a GUI program and prints nothing.
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     proc = subprocess.Popen([str(exe), str(run_file)], cwd=str(directory),
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True, encoding="utf-8", errors="replace")
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, creationflags=flags)
     deadline = t0 + timeout_s
     status = "completed"
     last_change = time.monotonic()
@@ -299,14 +304,9 @@ def run_stbatch(
     returncode: int | None = None
     ours: dict[int, tuple[str, float]] = {}
     while True:
+        time.sleep(poll_s)
         if returncode is None:
-            try:
-                stdout, stderr = proc.communicate(timeout=poll_s)
-                returncode = proc.returncode
-            except subprocess.TimeoutExpired:
-                pass
-        else:
-            time.sleep(poll_s)
+            returncode = proc.poll()
         now = time.monotonic()
         ours = {pid: v for pid, v in list_processes(watch).items()
                 if pid not in before_pids and pid != proc.pid}
@@ -343,8 +343,9 @@ def run_stbatch(
         running.append({"pid": proc.pid, "name": Path(str(exe)).name})
     if status == "stalled":
         notes.append("STRAP processes are still open but nothing has changed for "
-                     f"{idle_s:g} s - STBatch is probably showing a message box. Check the "
-                     "screen; the error text is usually also in ERR*.LST.")
+                     f"{idle_s:g} s - STBatch is probably showing a message box, or the solver "
+                     "window is frozen. Check the screen; the error text is usually also in "
+                     "ERR*.LST. The processes were left open.")
     elif status == "timeout":
         notes.append(f"not finished after {timeout_s} s; processes were left running")
     ok = status == "completed" and not fresh_errors and not missing
