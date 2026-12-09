@@ -101,6 +101,13 @@ to `wait_s` (default 45 s) and otherwise returns `status: "running"` with a
 `job_id`; `strap_job_status(job_id)` keeps waiting. A second run while one is
 active is refused with `status: "busy"`.
 
+STBatch starts the report while the solver is still running, so a REPORT after
+SOLVE in the same run file is written without results. `strap_run` therefore
+runs the part up to SOLVE, waits for the whole solution, and then runs the
+REPORT lines as a second STBatch call on the solved model (`phases` in the
+result). `MODEL n` runs are pre-checked: `GEOMnnn.DAT` must exist, and SOLVE
+without LOADS needs `FORCEnnn.DAT` (otherwise the solver stops with IO-09).
+
 
 | status | meaning |
 |---|---|
@@ -122,7 +129,7 @@ model unstable and SOLVE gives no results. To copy or rebuild an existing model
 use `strap_geoin_to_geometry`, which replays its whole `GEOINnnn.DAT` (units and
 model type included) instead of re-typing lines.
 
-## Tools (29)
+## Tools (30)
 
 **Session & licence** — `strap_health`, `atir_confirm_licence`
 
@@ -133,6 +140,8 @@ model type included) instead of re-typing lines.
 - `strap_render_loads`, `strap_render_run_file`, `strap_render_report`
 - `strap_run`, `strap_solve_and_report` — run STBatch (licence declaration)
 - `strap_job_status` — result of a background STBatch job
+- `strap_stop_job` — end the STRAP processes this MCP's job started (only on
+  request, e.g. after `stalled`; never automatic, never other processes)
 - `strap_list_models` — model numbers and their files
 - `strap_read_geoin` — read a model's geometry command log (summary incl.
   units and model type; lines paged with `next_offset`)

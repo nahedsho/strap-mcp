@@ -22,8 +22,9 @@ TMP = Path(__file__).parent / "_tmp_jobs"
 SLOW = r'''
 import sys, time
 from pathlib import Path
+import os
 data = sys.stdin.read()            # must be EOF at once (DEVNULL), never the MCP pipe
-time.sleep(3)
+time.sleep(float(os.environ.get("FAKE_SLEEP", "3")))
 (Path(sys.argv[1]).parent / "out.csv").write_text("NODES\n1 , 0 , 0\n" + data)
 '''
 
@@ -39,6 +40,7 @@ def slow_install(monkeypatch):
     work = TMP / "work"
     work.mkdir()
     (work / "r.rpt").write_text("[REPORT]\n")
+    (work / "GEOM001.DAT").write_bytes(b"g")                 # model 1 exists
     monkeypatch.setenv("STRAP_HOME", str(inst))
     for var in ("STRAP_MCP_DRY_RUN", "STRAP_MCP_READ_ONLY", "STRAP_MCP_LICENCE"):
         monkeypatch.delenv(var, raising=False)
@@ -95,3 +97,15 @@ def test_short_run_returns_result_directly(slow_install):
                          model_dir=str(work), wait_s=60)
     assert r["status"] == "completed" and r["ok"] and r["job_id"]
     assert server.strap_job_status()["job_id"] == r["job_id"]        # latest job
+
+
+def test_stop_job_ends_only_our_processes(slow_install, monkeypatch):
+    work = slow_install
+    monkeypatch.setenv("FAKE_SLEEP", "30")
+    first = server.strap_run(run_file_text="MODEL 1\nREPORT r.rpt out.csv\nEND\n",
+                             model_dir=str(work), wait_s=2.5)      # one poll has seen it
+    assert first["status"] == "running"
+    stopped = server.strap_stop_job()
+    assert stopped["stopped"] and all(s["stopped"] for s in stopped["stopped"])
+    final = server.strap_job_status(job_id=first["job_id"], wait_s=60)
+    assert final["status"] == "failed" and "out.csv" in final["missing_outputs"]

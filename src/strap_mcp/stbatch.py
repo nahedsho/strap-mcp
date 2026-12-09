@@ -127,19 +127,36 @@ class RunPlan:
     solve: bool
     report_outputs: list[str]
     prompting_reports: bool
+    model: str = "CURRENT"          # NEW | CURRENT | model number
+    model_dir: str | None = None    # MODEL ... DIR folder
+    loads: bool = False             # a LOADS line (with or without file)
+
+
+def _model_line(tok: list[str]) -> tuple[str, str | None]:
+    """``MODEL NEW|CURRENT|n [DIR folder] ...`` -> (model, DIR folder)."""
+    model = tok[1].upper() if len(tok) > 1 else "CURRENT"
+    folder = None
+    if len(tok) > 3 and tok[2].upper() == "DIR":
+        folder = tok[3]
+    return model, folder
 
 
 def parse_run_file(text: str) -> RunPlan:
     inputs: list[str] = []
     outputs: list[str] = []
-    solve = prompting = False
+    solve = prompting = loads = False
+    model, folder = "CURRENT", None
     for raw in text.splitlines():
         tok = raw.split()
         if not tok:
             continue
         cmd = tok[0].upper()
-        if cmd in ("GEOM", "LOADS") and len(tok) > 1:
+        if cmd == "MODEL":
+            model, folder = _model_line(tok)
+        elif cmd in ("GEOM", "LOADS") and len(tok) > 1:
             inputs.append(tok[1])
+        if cmd == "LOADS":
+            loads = True
         elif cmd == "SOLVE":
             solve = True
         elif cmd == "REPORT" and len(tok) > 1:
@@ -148,7 +165,7 @@ def parse_run_file(text: str) -> RunPlan:
                 outputs.append(tok[2])
             else:
                 prompting = True
-    return RunPlan(inputs, solve, outputs, prompting)
+    return RunPlan(inputs, solve, outputs, prompting, model, folder, loads)
 
 
 def preflight(plan: RunPlan, directory: Path) -> list[str]:
@@ -158,7 +175,37 @@ def preflight(plan: RunPlan, directory: Path) -> list[str]:
     if plan.prompting_reports:
         problems.append("REPORT without a fixed output file name opens a file dialog; "
                         "give an output file name")
+    if plan.model.isdigit():
+        n = int(plan.model)
+        home = Path(plan.model_dir) if plan.model_dir else directory
+        if not (home / f"GEOM{n:03d}.DAT").is_file():
+            problems.append(f"model {n}: GEOM{n:03d}.DAT not found in {home}. When copying a "
+                            "model copy all its nnn files, or rebuild it with "
+                            "strap_geoin_to_geometry + MODEL NEW.")
+        elif plan.solve and not plan.loads and not (home / f"FORCE{n:03d}.DAT").is_file():
+            problems.append(f"model {n}: SOLVE without LOADS needs FORCE{n:03d}.DAT (the solver "
+                            "stops with IO-09). Add a 'LOADS' line to recalculate the loads, or "
+                            "copy all the model's files.")
     return problems
+
+
+def split_solve_and_reports(text: str) -> tuple[str, str | None]:
+    """STBatch starts the report while the solver is still running (laptop: the
+    report file appeared in the same second the solver started, without
+    results). Split a run file into the part up to SOLVE and a second run with
+    the REPORT lines that follow it. Returns (first, second-or-None); the
+    second has a ``MODEL {model}`` placeholder filled in by the caller."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    words = [ln.split()[0].upper() for ln in lines]
+    if "SOLVE" not in words:
+        return text, None
+    at = words.index("SOLVE")
+    later = [ln for ln, w in zip(lines[at + 1:], words[at + 1:]) if w == "REPORT"]
+    if not later:
+        return text, None
+    first = [ln for ln, w in zip(lines, words)
+             if w != "END" and not (w == "REPORT" and ln in later)]
+    return "\n".join(first + ["END"]) + "\n", "\n".join(["{model}"] + later + ["END"]) + "\n"
 
 
 @dataclass
@@ -179,6 +226,7 @@ class RunResult:
     stdout: str = ""
     stderr: str = ""
     error_text: dict[str, str] = field(default_factory=dict)   # cleaned ERR*.LST
+    phases: list[dict] = field(default_factory=list)           # solve run, report run
 
     @property
     def outputs(self) -> list[str]:
@@ -199,8 +247,7 @@ class RunResult:
             "error_text": self.error_text,
             "problems": self.problems,
             "still_running": self.still_running,
-            "stdout_tail": self.stdout[-2000:],
-            "stderr_tail": self.stderr[-2000:],
+            "phases": self.phases,
         }
 
 
@@ -310,6 +357,10 @@ def run_stbatch(
         now = time.monotonic()
         ours = {pid: v for pid, v in list_processes(watch).items()
                 if pid not in before_pids and pid != proc.pid}
+        LIVE_PIDS.clear()
+        LIVE_PIDS.update({pid: name for pid, (name, _) in ours.items()})
+        if returncode is None:
+            LIVE_PIDS[proc.pid] = Path(str(exe)).name
         state = (_snapshot(directory, run_file.name), returncode,
                  sorted((pid, cpu) for pid, (_, cpu) in ours.items()))
         if state != last_state:
@@ -354,3 +405,92 @@ def run_stbatch(
     return RunResult(status, ok, returncode, run_file, time.monotonic() - t0, changed,
                      fresh_errors, results, missing, notes, running, stdout or "", stderr or "",
                      error_text)
+
+
+#: STRAP processes started by the run in progress (pid -> name); used by
+#: :func:`stop_live` when the user asks to stop a job. Nothing else is touched.
+LIVE_PIDS: dict[int, str] = {}
+
+
+def stop_live() -> list[dict]:
+    """End the processes the current run started (taskkill /T /F per pid).
+    Only called on an explicit request; runs never kill anything by themselves."""
+    stopped = []
+    for pid, name in list(LIVE_PIDS.items()):
+        if not _alive(pid):
+            stopped.append({"pid": pid, "name": name, "stopped": True, "note": "already ended"})
+            continue
+        done = subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
+                              capture_output=True, text=True, errors="replace")
+        entry = {"pid": pid, "name": name, "stopped": not _alive(pid)}
+        if not entry["stopped"]:
+            entry["note"] = (done.stderr or done.stdout).strip()
+        stopped.append(entry)
+    LIVE_PIDS.clear()
+    return stopped
+
+
+def _alive(pid: int) -> bool:
+    try:
+        import psutil
+    except ImportError:
+        return pid in _tasklist(frozenset(n for n in LIVE_PIDS.values()))
+    return psutil.pid_exists(pid)
+
+
+def _geom_models(folder: Path) -> set[int]:
+    try:
+        return {int(p.stem[4:]) for p in folder.iterdir() if p.is_file()
+                and p.suffix.upper() == ".DAT" and p.stem.upper().startswith("GEOM")
+                and p.stem[4:].isdigit()}
+    except OSError:
+        return set()
+
+
+def run_solve_then_reports(run_file: Path, exe: Path, cwd: Path | None = None,
+                           **runner) -> RunResult:
+    """Run a run file; when REPORT lines follow SOLVE, run them as a second
+    STBatch call after the whole solution has finished (see
+    :func:`split_solve_and_reports`). Otherwise the same as :func:`run_stbatch`."""
+    directory = cwd or run_file.parent
+    text = run_file.read_text(errors="replace")
+    first, second = split_solve_and_reports(text)
+    if second is None:
+        return run_stbatch(run_file, exe, cwd=cwd, **runner)
+    plan = parse_run_file(text)
+    problems = preflight(plan, directory)
+    if problems:
+        return RunResult("refused", False, None, run_file, problems=problems)
+
+    home = Path(plan.model_dir) if plan.model_dir else directory
+    before = _geom_models(home)
+    solve_path = run_file.with_name(f"{run_file.stem}_solve.dat")
+    solve_path.write_text(first, encoding="ascii", newline="\r\n")
+    a = run_stbatch(solve_path, exe, cwd=cwd, **runner)
+    phase_a = {"run_file": str(solve_path), "status": a.status, "seconds": round(a.seconds, 1)}
+    if not a.ok:
+        a.phases = [phase_a]
+        a.missing_outputs += [o for o in plan.report_outputs if o not in a.missing_outputs]
+        a.problems.append("reports were not run: the solve did not complete")
+        a.run_file = run_file
+        return a
+
+    if plan.model == "NEW":
+        new = sorted(_geom_models(home) - before)
+        model = str(new[-1]) if new else "CURRENT"
+    else:
+        model = plan.model
+    line = f"MODEL {model}"
+    if plan.model_dir and model != "CURRENT":
+        line += f" DIR {plan.model_dir}"
+    report_path = run_file.with_name(f"{run_file.stem}_report.dat")
+    report_path.write_text(second.replace("{model}", line), encoding="ascii", newline="\r\n")
+    b = run_stbatch(report_path, exe, cwd=cwd, **runner)
+    return RunResult(
+        b.status, b.ok, b.returncode, run_file, a.seconds + b.seconds,
+        sorted(set(a.created_or_modified) | set(b.created_or_modified)),
+        a.fresh_errors + [e for e in b.fresh_errors if e not in a.fresh_errors],
+        a.result_files, b.missing_outputs, a.problems + b.problems, b.still_running,
+        error_text={**a.error_text, **b.error_text},
+        phases=[phase_a, {"run_file": str(report_path), "status": b.status,
+                          "seconds": round(b.seconds, 1)}])

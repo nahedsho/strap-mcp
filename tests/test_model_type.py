@@ -79,3 +79,34 @@ def _check_warnings(tmp_path: Path) -> None:
     r = server.strap_render_geometry(joints=[{"no": 1, "x": 0, "y": 0}], model_type="PLANE",
                                      model_dir=str(tmp_path))
     assert "not verified" in r["warnings"][0]
+
+
+def test_replay_puts_model_type_in_first_joint_section():
+    """Laptop: MODEL GRID right after the first COORD 2 is accepted (test5);
+    before any header it is an ILLEGAL HEADER (test4)."""
+    lines = parse_geoin(GUI_LOG).replay().splitlines()
+    assert lines == ["REPLACE", "/ Units M Ton", "/ JOINT COORDINATES", "COORD 2",
+                     "MODEL GRID", "1 0 0", "2 5 0"]
+    plain = parse_geoin("IGNORE\n/ JOINT COORDINATES\n1 0 0 0\n").replay().splitlines()
+    assert plain == ["REPLACE", "/ JOINT COORDINATES", "1 0 0 0"]
+
+
+def test_solve_and_report_names_the_bad_field():
+    folder = Path(__file__).parent / "_tmp_sar"
+    folder.mkdir(exist_ok=True)
+    try:
+        r = server.strap_solve_and_report(title="t", joints=[{"no": 1, "x": 0, "yy": 1}],
+                                          model_dir=str(folder))
+        assert r["ok"] is False and r["stage"] == "geometry"
+        assert "yy" in r["error"] and "Accepted fields" in r["error"]
+        r = server.strap_solve_and_report(title="t", joints=[{"no": 1, "x": 0, "y": 0}],
+                                          cases_json=[{"name": "no title"}],
+                                          model_dir=str(folder))
+        assert r["ok"] is False and r["stage"] == "loads" and "title" in r["error"]
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_stop_job_with_nothing_running():
+    r = server.strap_stop_job()
+    assert r["ok"] and r["stopped"] == []
