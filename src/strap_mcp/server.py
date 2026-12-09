@@ -63,6 +63,7 @@ from .loads import (
 )
 from .report import ReportTemplate, full_model_template
 from .results import parse_report
+from .solvehost import find_solver, solve_hosted
 from .stbatch import ReportSpec, RunFile, run_solve_then_reports, stop_live
 from .steeltab import (
     SHAPE_CODES,
@@ -546,6 +547,44 @@ def strap_stop_job() -> dict:
     if not stopped:
         return {"ok": True, "stopped": [], "note": "no STRAP process of this MCP is running"}
     return {"ok": all(s["stopped"] for s in stopped), "stopped": stopped}
+
+
+@server.tool(description=(
+    "EXPERIMENTAL. Solve an existing model by starting STRAP's solver directly, the "
+    "way STBatch does (SOLVSCR.EXE MODELnnn HWND<window>), but with a hidden window of "
+    "this MCP as the parent that stays open for the whole solution. On a licensed "
+    "install the batch solve stopped after the matrix assembly once STBatch (the "
+    "parent) had exited; this keeps the parent alive. Build the model first with "
+    "strap_run (MODEL NEW + GEOM + LOADS, no SOLVE). Returns status as strap_run plus "
+    "host_messages (what the solver sent to the parent window). Background job; needs "
+    "a licence declaration."
+))
+def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: float = 45) -> dict:
+    cfg = _cfg()
+    directory = _resolve_dir(model_dir)
+    refusal = _executor_gate(cfg)
+    if refusal:
+        return refusal
+    if cfg.dry_run:
+        return {"ok": False, "dry_run": True, "note": "dry_run enabled; the solver was NOT started."}
+    solver = find_solver(cfg.stbatch_exe.parent)
+    if solver is None:
+        return {"ok": False, "error": f"SOLVSCR.EXE not found next to {cfg.stbatch_exe}"}
+    busy = jobs.active()
+    if busy:
+        return {"ok": False, "status": "busy", "job_id": busy.id,
+                "error": f"job {busy.id} is still running; check it with strap_job_status"}
+
+    def work() -> dict:
+        result = solve_hosted(model, directory, solver, timeout_s=cfg.timeout_s,
+                              idle_s=cfg.idle_s, end_processes=cfg.end_processes,
+                              capture=cfg.capture)
+        out = result.summary()
+        out.update(model_dir=str(directory), command_line=result.command_line,
+                   host_messages=result.host_messages)
+        return out
+
+    return jobs.launch("strap_solve_hosted", work, wait_s)
 
 
 @server.tool(description=(

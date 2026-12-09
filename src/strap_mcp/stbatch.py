@@ -264,6 +264,8 @@ class RunResult:
     stall_kind: str | None = None             # message_box | waiting_for_input | busy
     timeline: list[dict] = field(default_factory=list)         # windows as they changed
     process_details: list[dict] = field(default_factory=list)  # at the stall, before ending
+    host_messages: list[dict] = field(default_factory=list)    # solver host (experimental)
+    command_line: list[str] = field(default_factory=list)
 
     @property
     def outputs(self) -> list[str]:

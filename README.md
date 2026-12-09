@@ -156,7 +156,7 @@ model unstable and SOLVE gives no results. To copy or rebuild an existing model
 use `strap_geoin_to_geometry`, which replays its whole `GEOINnnn.DAT` (units and
 model type included) instead of re-typing lines.
 
-## Tools (30)
+## Tools (31)
 
 **Session & licence** — `strap_health`, `atir_confirm_licence`
 
@@ -167,6 +167,11 @@ model type included) instead of re-typing lines.
 - `strap_render_loads`, `strap_render_run_file`, `strap_render_report`
 - `strap_run`, `strap_solve_and_report` — run STBatch (licence declaration)
 - `strap_job_status` — result of a background STBatch job
+- `strap_solve_hosted` — **experimental**: solve a built model by starting STRAP's
+  solver the way STBatch does (`SOLVSCR.EXE MODELnnn HWND<window>`), with a hidden
+  MCP window as the parent that stays open for the whole solution (on a licensed
+  install the batch solve stopped once STBatch, the parent, had exited); records
+  the messages the solver sends to its parent
 - `strap_stop_job` — end the STRAP processes this MCP's job started (only on
   request, e.g. after `stalled`; never automatic, never other processes)
 - `strap_list_models` — model numbers and their files
