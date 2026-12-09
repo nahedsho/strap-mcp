@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# ATIR's own shipped help files (extracted from the installer) — not ours,
+# do not publish.
+research/chm/
+# Plain-text conversion of the same help (research/tools/chm2txt.py).
+research/text/
+
+# ATIR demo models / any ATIR data files — corpus tests read them via
+# STRAP_DEMO_DIR from a local install; never commit them.
+*.DAT
+*.dat
+!tests/**/*.dat
+!research/trackB/sample/*.dat
+ZZMODEL.DIR
+*.SEC
+*.CLM
+*.BMD
+
+# Local scratch dirs created by tests
+tests/_tmp_*/
+
+# Black-box format study — gated pending legal review, not for publication.
+research/trackE/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+
+# Local build / smoke-test artefacts
+.venv-smoke/
+dist/
+tests/_tmp_*/

@@ -1,0 +1,6 @@
+MODEL 1
+GEOM add.geom
+LOADS
+SOLVE
+REPORT frame2d.report out_b6.csv
+END

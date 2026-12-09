@@ -1,0 +1,163 @@
+# strap-mcp
+
+Unofficial, community [MCP](https://modelcontextprotocol.io) server for **ATIR**
+structural software on Windows — **STRAP**, **AutoSTRAP**, **CroSec**, the
+steel section tables, and the settings of **BeamD**, **ColW** and **Found**.
+
+It lets AI assistants (Claude, or any MCP client) turn a layered DXF plan into a
+STRAP model, build and edit models, solve them and read results, compute section
+properties, and manage design defaults — entirely through **files and the
+STBatch command-line program**. No GUI automation, no screen reading, and no
+decompiling of ATIR programs.
+
+> **Not affiliated with, or endorsed by, ATIR Software Ltd.** STRAP, BeamD,
+> AutoSTRAP and the other product names are trademarks of ATIR Software Ltd.
+> This is an independent interoperability tool for your own licensed or trial
+> installation.
+>
+> **Engineering responsibility:** models, loads and results produced with this
+> tool must be checked by a qualified engineer.
+
+## How it works
+
+```
+                     ┌─ DXF / DWG plan ── autostrap_convert ──┐
+MCP client ─▶ strap-mcp ─┤                                        ├─▶ GEOM/LOADS/run/report ─▶ STBatch.exe
+     ▲                   └─ settings, sections, steel tables (text files)                         │
+     └──────────── parsed results, model files (read-only decoders) ◀─────────────────────────────┘
+```
+
+## Licence declaration — asked, never checked
+
+Running ATIR programs needs a licensed or trial installation. **This MCP never
+verifies that**: it does not read the Windows registry, never opens licence or
+protection files, and never calls ATIR's licence components. You declare it:
+
+- persistently with `STRAP_MCP_LICENCE=licensed` (or `trial`), or
+- per session: the assistant asks you, then calls `atir_confirm_licence`.
+
+Without a declaration everything that reads or writes files still works and
+`STRAP_MCP_DRY_RUN=1` writes run files without executing; only tools that launch
+an ATIR executable refuse. Licence-related files (`*.lic`, `*.hdn`,
+`LOCKUPD.ATR`, `DATT.DAT`, `atrlcc*`, …) are on a deny-list every file tool
+honours, and a test fails the build if source code touches the registry.
+
+## Requirements
+
+- Windows with STRAP installed (provides `STBatch.exe`) for solving/exporting.
+  Everything else (DXF conversion, section properties, settings, decoding) works
+  without running ATIR software.
+- Python 3.10+.
+- Optional: `ezdxf` (`pip install strap-mcp[dxf]`) for full DXF support; a
+  built-in reader handles plain DXF files without it. DWG needs the free
+  [ODA File Converter](https://www.opendesign.com/guestfiles/oda_file_converter).
+
+## Install & configure
+
+```bash
+pip install -e ".[dxf]"      # from this repository
+strap-mcp                    # speaks MCP over stdio
+```
+
+```json
+{
+  "mcpServers": {
+    "strap-mcp": {
+      "command": "strap-mcp",
+      "env": {
+        "STRAP_HOME": "C:\\STRAP",
+        "STRAP_MODEL_DIR": "C:\\Users\\you\\models",
+        "STRAP_MCP_LICENCE": "licensed"
+      }
+    }
+  }
+}
+```
+
+The install folder comes from `STRAP_HOME` (or `STRAP_PATH` / `STRAPFOLDER`),
+otherwise from a list of common folders (`C:\STRAP`, `C:\STRAP1`, `C:\ATIR`, …).
+
+| Env var | Effect |
+|---|---|
+| `STRAP_HOME` | ATIR install folder |
+| `STRAP_MODEL_DIR` | default working folder for models |
+| `STRAP_MCP_LICENCE` | `licensed` or `trial` (self-declared) |
+| `STRAP_MCP_READ_ONLY=1` | refuse every write and every STBatch run |
+| `STRAP_MCP_DRY_RUN=1` | write files but never execute STBatch; previews INI edits |
+| `STRAP_MCP_TIMEOUT_S` | max seconds per STBatch run (default 3600) |
+
+## Tools (27)
+
+**Session & licence** — `strap_health`, `atir_confirm_licence`
+
+**STRAP models**
+- `strap_render_geometry` — batch geometry: joints, members, restraints,
+  materials, sections (rectangular, tables, plates, all 8 computed `COMP`
+  shapes), releases, springs, block copies, member rotation, raw sections
+- `strap_render_loads`, `strap_render_run_file`, `strap_render_report`
+- `strap_run`, `strap_solve_and_report` — run STBatch (licence declaration)
+- `strap_list_models` — model numbers and their files
+- `strap_read_geoin` — read a model's geometry command log
+- `strap_export` — STAAD `.std`, StruCAD `.snf`, SDNF `.sdn` export (licence
+  declaration)
+- `strap_verify_install` — automated live checks for contributors (licence
+  declaration)
+
+**AutoSTRAP (DXF → STRAP)**
+- `autostrap_read_drawing` — units, extent, layers, suggested layer roles
+- `autostrap_convert` — beams and walls from parallel line pairs, columns from
+  closed shapes, beam depths from `20/70` texts; plane or multi-level space
+  models (walls as shell elements); optional dead/live beam loads
+- `autostrap_inspect_dxf`, `autostrap_check_dxf`, `autostrap_status`
+
+**CroSec & steel tables**
+- `cros_list_shapes`, `cros_section_properties` — CroSec's 30 parametric shapes
+  evaluated headlessly: area, centroid, Ix/Iy/Ixy, principal axes, moduli, and a
+  ready STRAP property line
+- `steel_table_items`, `steel_table_write`, `steel_table_read` — the documented
+  steel-table ASCII exchange format
+- `coldformed_list_shapes`, `coldformed_add_shape` — user cold-formed shapes in
+  `USERSECT.DAT`
+
+**Settings of STRAP / BeamD / ColW / Found / bar schedules / CroSec**
+- `atir_ini_read`, `atir_ini_set` — lossless edits of the program INI files
+  (design codes, concrete, covers, bar tables, units…); protection entries are
+  never shown or written; menu commands need explicit confirmation
+
+**Status** — `beamd_status`
+
+## Typical workflow: drawing → solved model
+
+1. `autostrap_read_drawing("plan.dxf")` → check units/extent, confirm the
+   suggested layer roles with the user.
+2. `autostrap_convert(path, roles_json, model="space", levels_json="[3, 6]",
+   dead_load=10, live_load=5)` → `geom_in.dat`, `loads_in.dat` and a report of
+   what was detected (and what was not).
+3. `strap_render_run_file(model="NEW", title="…", geom="geom_in.dat",
+   loads="loads_in.dat", solve=True, reports=…)` and `strap_run`.
+
+## Limits (honest)
+
+- Solving and exporting go through STBatch; ColW, Found and BeamD **design
+  runs** have no documented headless trigger. Their settings are editable here;
+  their project files (`.CLM`, BeamD, Found) are not decoded yet.
+- `autostrap_convert` does not mesh slabs, model wall openings, L/T flanges or
+  eccentric offsets, and depends on drawings that keep element types on separate
+  layers.
+- Binary model/result files are not decoded (readers are held back pending a
+  licence-terms review).
+- STRAP design parameters (`POSTPnnn.DAT`) are not decoded.
+- The live STBatch behaviour behind `strap_run`/`strap_export` still needs a run
+  of `strap_verify_install` on a licensed machine.
+
+## Development
+
+```bash
+pip install -e ".[dxf,dev]"
+pytest                                   # no ATIR software needed
+STRAP_DEMO_DIR="C:\STRAP\demo" pytest    # + checks against ATIR's demo models
+STRAP_MCP_DXF_DIR="C:\drawings" pytest   # + your own drawings
+```
+
+ATIR files (help, demo models, saved projects) are never committed. See
+`CONTRIBUTING.md` and `research/DEEP_RESEARCH.md` (findings and roadmap).

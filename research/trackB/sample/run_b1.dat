@@ -1,0 +1,6 @@
+MODEL NEW Plane frame
+GEOM frame2d.geom
+LOADS frame2d.loads
+SOLVE
+REPORT frame2d.report out.csv
+END
