@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import re
 import subprocess
 import time
@@ -189,6 +190,25 @@ def preflight(plan: RunPlan, directory: Path) -> list[str]:
     return problems
 
 
+def with_model_dir(text: str, folder: Path) -> str:
+    """Rewrite a run file for STBatch started outside the model folder: the
+    MODEL line gets ``DIR folder`` (documented: GEOM/LOADS files are then
+    searched there) and REPORT file names become absolute paths."""
+    if " " in str(folder):
+        raise ValueError(f"model folder {folder} contains spaces; the run file cannot carry it")
+    out = []
+    for line in text.splitlines():
+        tok = line.split()
+        if tok and tok[0].upper() == "MODEL" and not (len(tok) > 2 and tok[2].upper() == "DIR"):
+            kind = tok[1] if len(tok) > 1 else "CURRENT"
+            line = " ".join(["MODEL", kind, "DIR", str(folder), *tok[2:]])
+        elif tok and tok[0].upper() == "REPORT" and len(tok) > 2 and not tok[2].startswith("*"):
+            names = [n if Path(n).is_absolute() else str(folder / n) for n in tok[1:3]]
+            line = " ".join(["REPORT", *names, *tok[3:]])
+        out.append(line)
+    return "\n".join(out) + "\n"
+
+
 def split_solve_and_reports(text: str) -> tuple[str, str | None]:
     """STBatch starts the report while the solver is still running (laptop: the
     report file appeared in the same second the solver started, without
@@ -227,6 +247,9 @@ class RunResult:
     stderr: str = ""
     error_text: dict[str, str] = field(default_factory=dict)   # cleaned ERR*.LST
     phases: list[dict] = field(default_factory=list)           # solve run, report run
+    processes_seen: list[dict] = field(default_factory=list)   # STRAP processes of this run
+    ended_processes: list[dict] = field(default_factory=list)  # ended by the runner
+    last_file_change_s: float | None = None                   # seconds after start
 
     @property
     def outputs(self) -> list[str]:
@@ -248,6 +271,9 @@ class RunResult:
             "problems": self.problems,
             "still_running": self.still_running,
             "phases": self.phases,
+            "processes_seen": self.processes_seen,
+            "ended_processes": self.ended_processes,
+            "last_file_change_s": self.last_file_change_s,
         }
 
 
@@ -316,15 +342,29 @@ def run_stbatch(
     settle_s: float = 3.0,
     poll_s: float = 2.0,
     watch: frozenset[str] = STRAP_PROCESSES,
+    done_quiet_s: float = 15.0,
+    end_processes: bool = True,
+    launch_dir: Path | None = None,
 ) -> RunResult:
-    """Run ``stbatch <run_file>`` and wait until the whole job has finished.
+    """Run ``stbatch <run_file>`` and decide when the job is over.
 
-    Finished = STBatch returned, every STRAP process started by this run has
-    ended, and the folder has been quiet for ``settle_s``. ``stalled`` = those
-    processes still exist but neither CPU time nor files changed for
-    ``idle_s`` (usually a message box waiting for the user). ``ok`` requires no
-    fresh ERR*.LST, every REPORT output present and, with SOLVE, fresh result
-    files.
+    Progress is judged from files only: the solver window keeps using CPU
+    while it waits (laptop: SOLVSCR.exe open for minutes, nothing written), so
+    CPU time is reported but is not progress.
+
+    * completed - STBatch and every STRAP process it started have ended and
+      the folder is quiet for ``settle_s``; or, with SOLVE, a fresh
+      RESLTnnn.DAT exists and nothing has changed for ``done_quiet_s`` while
+      the solver window is still open (it waits for a click). The processes
+      this run started are then ended.
+    * stalled - nothing changed for ``idle_s`` without results; the
+      processes this run started are ended (``end_processes``) so the next
+      run is not blocked. ``processes_seen`` shows how far the solution got.
+
+    Only processes that did not exist before this run are ever ended.
+    ``launch_dir`` is the working folder of STBatch (default: the model
+    folder); the STRAP folder is put first on PATH as when STBatch is typed at
+    a command prompt.
     """
     directory = cwd or run_file.parent
     plan = parse_run_file(run_file.read_text(errors="replace"))
@@ -333,23 +373,30 @@ def run_stbatch(
     if problems:
         return RunResult("refused", False, None, run_file, problems=problems)
 
+    if launch_dir is not None and Path(launch_dir) != Path(directory):
+        try:
+            run_file.write_text(with_model_dir(run_file.read_text(errors="replace"), directory),
+                                encoding="ascii", newline="\r\n")
+        except ValueError as exc:
+            return RunResult("refused", False, None, run_file, problems=[str(exc)])
     before = _snapshot(directory, run_file.name)
     before_pids = set(list_processes(watch))
-    # Fully detached from the MCP server's stdio: when run under an MCP client,
-    # stdin is the protocol pipe. An inherited stdin/stdout lets STBatch or the
-    # solver it starts block on that pipe (seen: solver frozen at "Creating
-    # matrix d.o.f N out of N"). STBatch is a GUI program and prints nothing.
+    env = dict(os.environ)
+    env["PATH"] = str(Path(str(exe)).parent) + os.pathsep + env.get("PATH", "")
+    # Detached from the MCP server's stdio (stdin is the MCP protocol pipe).
     flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    proc = subprocess.Popen([str(exe), str(run_file)], cwd=str(directory),
+    proc = subprocess.Popen([str(exe), str(run_file)], cwd=str(launch_dir or directory), env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, creationflags=flags)
     deadline = t0 + timeout_s
     status = "completed"
     last_change = time.monotonic()
-    last_state: object = None
-    stdout = stderr = ""
+    last_files: object = None
     returncode: int | None = None
     ours: dict[int, tuple[str, float]] = {}
+    seen: dict[int, dict] = {}
+    ended: list[dict] = []
+    notes: list[str] = []
     while True:
         time.sleep(poll_s)
         if returncode is None:
@@ -357,23 +404,38 @@ def run_stbatch(
         now = time.monotonic()
         ours = {pid: v for pid, v in list_processes(watch).items()
                 if pid not in before_pids and pid != proc.pid}
+        for pid, (name, cpu) in ours.items():
+            entry = seen.setdefault(pid, {"pid": pid, "name": name,
+                                          "first_seen_s": round(now - t0, 1)})
+            entry.update(last_seen_s=round(now - t0, 1), cpu_s=round(cpu, 1))
         LIVE_PIDS.clear()
         LIVE_PIDS.update({pid: name for pid, (name, _) in ours.items()})
         if returncode is None:
             LIVE_PIDS[proc.pid] = Path(str(exe)).name
-        state = (_snapshot(directory, run_file.name), returncode,
-                 sorted((pid, cpu) for pid, (_, cpu) in ours.items()))
-        if state != last_state:
-            last_state, last_change = state, now
-        if returncode is not None and not ours and now - last_change >= settle_s:
+        files = _snapshot(directory, run_file.name)
+        if files != last_files:
+            last_files, last_change = files, now
+        quiet = now - last_change
+        if returncode is not None and not ours and quiet >= settle_s:
+            break
+        solved = plan.solve and any(_SOLVED_FILE.match(n) for n, st in files.items()
+                                    if before.get(n) != st)
+        if solved and quiet >= done_quiet_s:
+            if ours or returncode is None:
+                notes.append("results were written and the solver window stayed open; the "
+                             "processes this run started were ended")
+                if end_processes:
+                    ended = _end_ours()
             break
         if now >= deadline:
             status = "timeout"
             break
-        if now - last_change >= idle_s:
+        if quiet >= idle_s:
             status = "stalled"
             break
 
+    if status in ("stalled", "timeout") and end_processes and (ours or returncode is None):
+        ended = _end_ours()
     after = _snapshot(directory, run_file.name)
     changed = sorted(n for n, st in after.items() if before.get(n) != st)
     error_text = {n: read_error_file(directory / n) for n in changed if _is_err(n)}
@@ -381,30 +443,39 @@ def run_stbatch(
     fresh_errors = list(error_text)
     results = [n for n in changed if _RESULT_FILE.match(n)]
     missing = [n for n in plan.report_outputs if n not in changed]
-    notes: list[str] = []
     if plan.solve and not any(_SOLVED_FILE.match(n) for n in changed):
         missing.append("solution results (RESLTnnn.DAT)")
-        if any(_MATRIX_FILE.match(n) for n in changed) and status == "completed":
+        if any(_MATRIX_FILE.match(n) for n in changed):
             notes.append("the stiffness matrix was assembled (MATRXnnn.DAT) but the solution did "
-                         "not finish: usually an unstable model - wrong model type (a REPLACE "
-                         "file without 'MODEL GRID' is a SPACE model), missing supports or "
-                         "missing/rejected properties. See error_text.")
-    running = [{"pid": pid, "name": name} for pid, (name, _) in ours.items()]
-    if returncode is None:
-        running.append({"pid": proc.pid, "name": Path(str(exe)).name})
+                         "not finish (no RESLTnnn.DAT). Common causes: unstable model (a REPLACE "
+                         "file without 'MODEL GRID' is a SPACE model, missing supports or "
+                         "properties); see processes_seen for which solver stages ran, and "
+                         "error_text.")
     if status == "stalled":
-        notes.append("STRAP processes are still open but nothing has changed for "
-                     f"{idle_s:g} s - STBatch is probably showing a message box, or the solver "
-                     "window is frozen. Check the screen; the error text is usually also in "
-                     "ERR*.LST. The processes were left open.")
+        notes.insert(0, f"no file changed for {idle_s:g} s and no results: the solver or a "
+                        "STRAP message box was waiting. "
+                        + ("The processes this run started were ended." if ended else
+                           "The processes were left open."))
     elif status == "timeout":
-        notes.append(f"not finished after {timeout_s} s; processes were left running")
+        notes.insert(0, f"not finished after {timeout_s} s"
+                        + ("; the processes this run started were ended" if ended else ""))
+    running = [] if ended else [{"pid": pid, "name": name} for pid, (name, _) in ours.items()]
+    if returncode is None and not ended:
+        running.append({"pid": proc.pid, "name": Path(str(exe)).name})
     ok = status == "completed" and not fresh_errors and not missing
     if status == "completed" and not ok:
         status = "failed"
-    return RunResult(status, ok, returncode, run_file, time.monotonic() - t0, changed,
-                     fresh_errors, results, missing, notes, running, stdout or "", stderr or "",
-                     error_text)
+    result = RunResult(status, ok, returncode, run_file, time.monotonic() - t0, changed,
+                       fresh_errors, results, missing, notes, running, "", "", error_text)
+    result.processes_seen = sorted(seen.values(), key=lambda e: e["first_seen_s"])
+    result.ended_processes = ended
+    result.last_file_change_s = round(last_change - t0, 1)
+    return result
+
+
+def _end_ours() -> list[dict]:
+    """End the processes of the current run (LIVE_PIDS only)."""
+    return stop_live()
 
 
 #: STRAP processes started by the run in progress (pid -> name); used by

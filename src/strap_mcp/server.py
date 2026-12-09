@@ -515,7 +515,7 @@ def _run_now(run_path: Path, directory: Path) -> dict:
     """Run STBatch and wait (called inside a background job)."""
     cfg = _cfg()
     result = run_solve_then_reports(run_path, cfg.stbatch_exe, cwd=directory,
-                                    timeout_s=cfg.timeout_s, idle_s=cfg.idle_s)
+                                    timeout_s=cfg.timeout_s, **cfg.runner_options())
     summary = result.summary()
     # error_text holds only error files written by this run, not stale ones.
     summary["model_dir"] = str(directory)
@@ -1085,7 +1085,7 @@ def strap_verify_install(model_dir: str | None = None, timeout_s: int = 600,
     def work() -> dict:
         try:
             report = run_verification(cfg.stbatch_exe, directory, timeout_s,
-                                      include_error_case, idle_s=cfg.idle_s)
+                                      include_error_case, **cfg.runner_options())
             return {"ok": report["all_ok"], **report}
         except OSError as exc:
             return {"ok": False, "error": str(exc)}

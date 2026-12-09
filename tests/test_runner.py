@@ -145,8 +145,9 @@ def test_message_box_like_hang_returns_stalled():
     try:
         r = run_stbatch(run, exe, cwd=run.parent, idle_s=4, **FAST)
         assert r.status == "stalled" and not r.ok
-        assert r.seconds < 30 and r.still_running
-        assert "message box" in r.problems[0]
+        assert r.seconds < 30 and not r.still_running          # ended, not left open
+        assert r.ended_processes and all(e["stopped"] for e in r.ended_processes)
+        assert "message box" in r.problems[0] and "were ended" in r.problems[0]
     finally:
         for pid in list_processes(WATCH):
             if pid not in _BASELINE:
@@ -229,3 +230,70 @@ def test_single_call_reproduces_the_laptop_race():
     run = _model("racy1", "MODEL NEW T\nGEOM g.dat\nSOLVE\nREPORT g.dat out.csv\nEND\n")
     run_stbatch(run, exe, cwd=run.parent, **FAST)
     assert (run.parent / "out.csv").read_text().endswith("results=False\n")
+
+
+# Laptop 0.2.3: SOLVSCR.exe stayed open for minutes, using CPU, writing nothing.
+SPINS = r'''
+import sys, time
+from pathlib import Path
+(Path(sys.argv[1]).parent / "MATRX001.DAT").write_bytes(b"m")
+end = time.time() + 600
+while time.time() < end:          # busy, like a solver window that never finishes
+    pass
+'''
+# A solver that finishes but leaves its window open (waits for a click).
+DONE_BUT_OPEN = r'''
+import sys, time
+from pathlib import Path
+folder = Path(sys.argv[1]).parent
+(folder / "GEOM001.DAT").write_bytes(b"g")
+time.sleep(1)
+(folder / "RESLT001.DAT").write_bytes(b"r")
+time.sleep(600)
+'''
+
+
+def test_busy_cpu_without_files_is_stalled_and_ended():
+    exe = _install("spin", SPINS)
+    run = _model("spin", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
+    r = run_stbatch(run, exe, cwd=run.parent, idle_s=4, **FAST)
+    assert r.status == "stalled" and r.seconds < 30, r.summary()
+    assert r.ended_processes and not r.still_running
+    assert any(p["cpu_s"] > 0 for p in r.processes_seen)          # CPU did not count
+    assert "MATRX001.DAT" in r.created_or_modified
+
+
+def test_results_written_window_left_open_is_completed():
+    exe = _install("open", DONE_BUT_OPEN)
+    run = _model("open", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
+    r = run_stbatch(run, exe, cwd=run.parent, idle_s=60, done_quiet_s=3, **FAST)
+    assert r.status == "completed" and r.ok, r.summary()
+    assert r.seconds < 30 and r.ended_processes
+    assert "window stayed open" in r.problems[0]
+
+
+# STBatch started from the install folder: the model is reached through DIR.
+FROM_INSTALL = r'''
+import os, sys
+from pathlib import Path
+run = Path(sys.argv[1])
+assert Path(os.getcwd()).name == "inst", os.getcwd()          # launched from the install dir
+for line in run.read_text().splitlines():
+    t = line.split()
+    if t and t[0] == "MODEL":
+        folder = Path(t[3])                                       # MODEL NEW DIR folder title
+        (folder / "GEOM001.DAT").write_bytes(b"g")
+    elif t and t[0] == "REPORT":
+        Path(t[2]).write_text("NODES\n1 , 0 , 0\n")               # absolute output path
+'''
+
+
+def test_launch_from_install_folder_uses_dir():
+    exe = _install("inst", FROM_INSTALL)
+    run = _model("inst", "MODEL NEW T\nGEOM g.dat\nREPORT g.dat out.csv\nEND\n")
+    r = run_stbatch(run, exe, cwd=run.parent, launch_dir=exe.parent, **FAST)
+    assert r.status == "completed" and r.ok, r.summary()
+    text = run.read_text().splitlines()
+    assert text[0] == f"MODEL NEW DIR {run.parent} T"
+    assert text[2] == f"REPORT {run.parent / 'g.dat'} {run.parent / 'out.csv'}"
+    assert {"GEOM001.DAT", "out.csv"} <= set(r.created_or_modified)
