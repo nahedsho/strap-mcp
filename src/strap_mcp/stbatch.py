@@ -462,6 +462,12 @@ def run_stbatch(
     error_text = {n: t for n, t in error_text.items() if t}      # an empty ERR file is no error
     if status in ("stalled", "timeout"):
         error_text.update(window_text_summary(windows))
+        stage = assembly_progress(windows)
+        if stage and stage[0] == stage[1] and plan.solve:
+            notes.append(f"the solver finished building the stiffness matrix ({stage[0]} of "
+                         f"{stage[1]} d.o.f.) and then stopped: the decomposition never "
+                         "started and no results (RESLTnnn.DAT) were written. The model "
+                         "is NOT solved.")
     fresh_errors = list(error_text)
     results = [n for n in changed if _RESULT_FILE.match(n)]
     missing = [n for n in plan.report_outputs if n not in changed]
@@ -500,6 +506,19 @@ def run_stbatch(
     return result
 
 
+def assembly_progress(windows: list[dict]) -> tuple[int, int] | None:
+    """(done, total) from a solver window's "Creating matrix d.o.f N out of M"."""
+    for w in windows:
+        texts = [t.strip() for t in w.get("texts", [])]
+        for i, t in enumerate(texts):
+            if t.lower().startswith("creating matrix") and i + 3 < len(texts):
+                try:
+                    return int(texts[i + 1]), int(texts[i + 3])
+                except ValueError:
+                    return None
+    return None
+
+
 def _end_ours() -> list[dict]:
     """End the processes of the current run (LIVE_PIDS only)."""
     return stop_live()
@@ -520,7 +539,12 @@ def stop_live() -> list[dict]:
             continue
         done = subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
                               capture_output=True, text=True, errors="replace")
-        entry = {"pid": pid, "name": name, "stopped": not _alive(pid)}
+        for _ in range(20):                    # termination is asynchronous
+            if not _alive(pid):
+                break
+            time.sleep(0.1)
+        entry = {"pid": pid, "name": name,
+                 "stopped": done.returncode == 0 or not _alive(pid)}
         if not entry["stopped"]:
             entry["note"] = (done.stderr or done.stdout).strip()
         stopped.append(entry)
