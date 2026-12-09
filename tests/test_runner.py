@@ -147,7 +147,7 @@ def test_message_box_like_hang_returns_stalled():
         assert r.status == "stalled" and not r.ok
         assert r.seconds < 30 and not r.still_running          # ended, not left open
         assert r.ended_processes and all(e["stopped"] for e in r.ended_processes)
-        assert "message box" in r.problems[0] and "were ended" in r.problems[0]
+        assert "waiting for input" in r.problems[0] and "were ended" in r.problems[0]
     finally:
         for pid in list_processes(WATCH):
             if pid not in _BASELINE:
@@ -313,14 +313,17 @@ ctypes.windll.user32.MessageBoxW(0, "Unit 4=FORCE001.DAT  IO-09 No such file",
 def test_stall_captures_window_text_and_screenshot_before_ending():
     exe = _install("msg", MSGBOX)
     run = _model("msg", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
-    r = run_stbatch(run, exe, cwd=run.parent, idle_s=4, **FAST)
-    assert r.status == "stalled" and r.stall_kind == "waiting_for_input", r.summary()
+    r = run_stbatch(run, exe, cwd=run.parent, idle_s=600, **FAST)
+    assert r.status == "stalled" and r.stall_kind == "message_box", r.summary()
+    assert r.seconds < 20                                   # not after idle_s
+    first = [e for e in r.timeline if e.get("title") == "STRAP solver - probe"]
+    assert first and first[0]["t_s"] < 5 and Path(first[0]["screenshot"]).is_file()
     box = [w for w in r.windows if w.get("title") == "STRAP solver - probe"]
     assert box and "IO-09 No such file" in "\n".join(box[0]["texts"])
     shot = Path(box[0]["screenshot"])
     assert shot.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" and shot.parent == run.parent
     assert "IO-09" in r.error_text["window: STRAP solver - probe"]
-    assert r.ended_processes and "waiting for input" in r.problems[0]
+    assert r.ended_processes and "message box is waiting" in r.problems[0]
 
 
 def test_capture_can_be_switched_off():
@@ -338,3 +341,21 @@ def test_assembly_progress_from_the_laptop_window():
              "Creating matrix d.o.f", "3689", "out of", "3689"]
     assert assembly_progress([{"title": "STRAP solver - CP test11", "texts": texts}]) == (3689, 3689)
     assert assembly_progress([{"title": "x", "texts": ["OK"]}]) is None
+
+
+# Laptop: the solver window shows "Creating matrix ... N out of N", then idles.
+IDLE_WINDOW = r'''
+import ctypes, sys, time
+from pathlib import Path
+(Path(sys.argv[1]).parent / "MATRX001.DAT").write_bytes(b"m")
+ctypes.windll.user32.MessageBoxW(0, "Creating matrix d.o.f 3689 out of 3689",
+                                 "STRAP solver - idle", 0x40)
+'''
+
+
+def test_idle_processes_stop_after_idle_quick_not_idle_s():
+    exe = _install("quick", HANGS)
+    run = _model("quick", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
+    r = run_stbatch(run, exe, cwd=run.parent, idle_s=600, idle_quick_s=5, **FAST)
+    assert r.status == "stalled" and r.stall_kind == "waiting_for_input", r.summary()
+    assert r.seconds < 25 and r.ended_processes
