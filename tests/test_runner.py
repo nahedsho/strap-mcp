@@ -359,3 +359,30 @@ def test_idle_processes_stop_after_idle_quick_not_idle_s():
     r = run_stbatch(run, exe, cwd=run.parent, idle_s=600, idle_quick_s=5, **FAST)
     assert r.status == "stalled" and r.stall_kind == "waiting_for_input", r.summary()
     assert r.seconds < 25 and r.ended_processes
+
+
+# Laptop 0.2.7: the solver window went blank - its program froze and stopped
+# redrawing. The fake draws a window, then blocks without pumping messages.
+FROZEN = r'''
+import sys, time, tkinter
+from pathlib import Path
+(Path(sys.argv[1]).parent / "MATRX001.DAT").write_bytes(b"m")
+root = tkinter.Tk()
+root.title("STRAP solver - frozen")
+tkinter.Label(root, text="Creating matrix d.o.f 3689 out of 3689").pack()
+root.update()
+time.sleep(600)                       # blocked: no messages processed any more
+'''
+
+
+def test_frozen_window_is_reported_with_process_details():
+    pytest.importorskip("tkinter")
+    exe = _install("frozen", FROZEN)
+    run = _model("frozen", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
+    r = run_stbatch(run, exe, cwd=run.parent, idle_s=600, idle_quick_s=12, **FAST)
+    assert r.status == "stalled" and r.stall_kind == "waiting_for_input", r.summary()
+    win = [w for w in r.windows if w.get("title") == "STRAP solver - frozen"]
+    assert win and win[0]["responding"] is False and "not responding" in win[0]["note"]
+    assert win[0]["screenshot_method"] == "screen"
+    solver = [d for d in r.process_details if "fake.py" in " ".join(d.get("cmdline", []))]
+    assert solver and solver[0]["cwd"] and "threads" in solver[0]
