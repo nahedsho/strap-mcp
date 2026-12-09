@@ -88,6 +88,7 @@ otherwise from a list of common folders (`C:\STRAP`, `C:\STRAP1`, `C:\ATIR`, …
 | `STRAP_MCP_IDLE_S` | no file written this long → `stalled` (default 180) |
 | `STRAP_MCP_END_PROCESSES=0` | leave the run's STRAP processes open instead of ending them |
 | `STRAP_MCP_LAUNCH_FROM=install` | start STBatch in the STRAP folder (model via `DIR`) |
+| `STRAP_MCP_CAPTURE=0` | do not record STRAP windows before ending a run's processes |
 
 ### How a run is judged
 
@@ -123,6 +124,13 @@ Progress is judged from files only: a solver window keeps using CPU while it
 waits. Only processes that did not exist before the run are ever ended. Every
 result lists `processes_seen` (which STRAP programs ran, when, CPU seconds) and
 `last_file_change_s`, so a stopped solution shows how far it got.
+
+Before it ends a stuck run, or a solver window left open after the results, the
+runner records the windows of the processes that run started: title, text of
+the standard controls (message boxes) and a PNG screenshot in the model folder
+(`windows`; the text also goes into `error_text`). `stall_kind` says whether the
+processes were idle (`waiting_for_input`) or `busy`. This is read-only: nothing
+is clicked or typed, and no other application's windows are looked at.
 
 `FORCEnnn.DAT`/`MATRXnnn.DAT` without `RESLTnnn.DAT` means the stiffness matrix
 was assembled but the solution did not finish — usually an unstable model.

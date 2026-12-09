@@ -26,6 +26,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .wincapture import capture_windows, window_text_summary
+
 
 @dataclass
 class ReportSpec:
@@ -250,6 +252,8 @@ class RunResult:
     processes_seen: list[dict] = field(default_factory=list)   # STRAP processes of this run
     ended_processes: list[dict] = field(default_factory=list)  # ended by the runner
     last_file_change_s: float | None = None                   # seconds after start
+    windows: list[dict] = field(default_factory=list)          # captured before ending
+    stall_kind: str | None = None                              # waiting_for_input | busy
 
     @property
     def outputs(self) -> list[str]:
@@ -274,6 +278,8 @@ class RunResult:
             "processes_seen": self.processes_seen,
             "ended_processes": self.ended_processes,
             "last_file_change_s": self.last_file_change_s,
+            "stall_kind": self.stall_kind,
+            "windows": self.windows,
         }
 
 
@@ -345,6 +351,7 @@ def run_stbatch(
     done_quiet_s: float = 15.0,
     end_processes: bool = True,
     launch_dir: Path | None = None,
+    capture: bool = True,
 ) -> RunResult:
     """Run ``stbatch <run_file>`` and decide when the job is over.
 
@@ -396,6 +403,8 @@ def run_stbatch(
     ours: dict[int, tuple[str, float]] = {}
     seen: dict[int, dict] = {}
     ended: list[dict] = []
+    windows: list[dict] = []
+    cpu_total = cpu_at_change = 0.0
     notes: list[str] = []
     while True:
         time.sleep(poll_s)
@@ -413,8 +422,9 @@ def run_stbatch(
         if returncode is None:
             LIVE_PIDS[proc.pid] = Path(str(exe)).name
         files = _snapshot(directory, run_file.name)
+        cpu_total = sum(cpu for _, cpu in ours.values())
         if files != last_files:
-            last_files, last_change = files, now
+            last_files, last_change, cpu_at_change = files, now, cpu_total
         quiet = now - last_change
         if returncode is not None and not ours and quiet >= settle_s:
             break
@@ -422,8 +432,12 @@ def run_stbatch(
                                     if before.get(n) != st)
         if solved and quiet >= done_quiet_s:
             if ours or returncode is None:
-                notes.append("results were written and the solver window stayed open; the "
-                             "processes this run started were ended")
+                notes.append("results were written and the solver window stayed open; see "
+                             "windows for its last screen"
+                             + ("; the processes this run started were ended"
+                                if end_processes else ""))
+                if capture:
+                    windows = capture_windows(set(LIVE_PIDS), directory, run_file.stem)
                 if end_processes:
                     ended = _end_ours()
             break
@@ -434,12 +448,20 @@ def run_stbatch(
             status = "stalled"
             break
 
-    if status in ("stalled", "timeout") and end_processes and (ours or returncode is None):
-        ended = _end_ours()
+    stall_kind = None
+    if status in ("stalled", "timeout") and (ours or returncode is None):
+        idle_cpu = cpu_total - cpu_at_change
+        stall_kind = "waiting_for_input" if idle_cpu < 0.05 * max(quiet, 1.0) else "busy"
+        if capture:
+            windows = capture_windows(set(LIVE_PIDS), directory, run_file.stem)
+        if end_processes:
+            ended = _end_ours()
     after = _snapshot(directory, run_file.name)
     changed = sorted(n for n, st in after.items() if before.get(n) != st)
     error_text = {n: read_error_file(directory / n) for n in changed if _is_err(n)}
     error_text = {n: t for n, t in error_text.items() if t}      # an empty ERR file is no error
+    if status in ("stalled", "timeout"):
+        error_text.update(window_text_summary(windows))
     fresh_errors = list(error_text)
     results = [n for n in changed if _RESULT_FILE.match(n)]
     missing = [n for n in plan.report_outputs if n not in changed]
@@ -452,8 +474,11 @@ def run_stbatch(
                          "properties); see processes_seen for which solver stages ran, and "
                          "error_text.")
     if status == "stalled":
-        notes.insert(0, f"no file changed for {idle_s:g} s and no results: the solver or a "
-                        "STRAP message box was waiting. "
+        why = ("the STRAP processes were idle (almost no CPU): waiting for input - a "
+               "message box or a click" if stall_kind == "waiting_for_input" else
+               "the STRAP processes kept using CPU without writing anything")
+        notes.insert(0, f"no file changed for {idle_s:g} s and no results; {why}. "
+                        "See windows (title, text, screenshot) for what was on screen. "
                         + ("The processes this run started were ended." if ended else
                            "The processes were left open."))
     elif status == "timeout":
@@ -470,6 +495,8 @@ def run_stbatch(
     result.processes_seen = sorted(seen.values(), key=lambda e: e["first_seen_s"])
     result.ended_processes = ended
     result.last_file_change_s = round(last_change - t0, 1)
+    result.windows = windows
+    result.stall_kind = stall_kind
     return result
 
 

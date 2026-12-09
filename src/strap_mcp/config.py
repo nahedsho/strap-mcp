@@ -47,6 +47,7 @@ class Config:
     idle_s: int = 180                      # no file progress this long -> 'stalled'
     end_processes: bool = True             # end this run's STRAP processes when stuck/done
     launch_from: str = "model"             # STBatch working folder: model | install
+    capture: bool = True                   # screenshot/text of STRAP windows before ending
 
     # --- licence declaration (self-declared by the user, never verified) ----
     licence: str | None = None             # STRAP_MCP_LICENCE: "licensed" | "trial"
@@ -75,6 +76,8 @@ class Config:
             end_processes=env.get("STRAP_MCP_END_PROCESSES", "1").strip().lower()
             not in {"0", "false", "no", "off"},
             launch_from=(env.get("STRAP_MCP_LAUNCH_FROM") or "model").strip().lower(),
+            capture=env.get("STRAP_MCP_CAPTURE", "1").strip().lower()
+            not in {"0", "false", "no", "off"},
             delimiter=env.get("STRAP_MCP_DELIMITER", ","),
             licence=env.get("STRAP_MCP_LICENCE"),
         )
@@ -102,7 +105,7 @@ class Config:
         if self.launch_from == "install" and self.stbatch_exe:
             launch_dir = self.stbatch_exe.parent
         return {"idle_s": self.idle_s, "end_processes": self.end_processes,
-                "launch_dir": launch_dir}
+                "launch_dir": launch_dir, "capture": self.capture}
 
     @property
     def stbatch_available(self) -> bool:
@@ -122,6 +125,7 @@ class Config:
             "idle_s": self.idle_s,
             "end_processes": self.end_processes,
             "launch_from": self.launch_from,
+            "capture": self.capture,
             "delimiter": self.delimiter,
             "licence_declared": _licence.declared_mode(self.licence),
             "licence_note": "self-declared by the user; this MCP never checks licences",

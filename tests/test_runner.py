@@ -297,3 +297,34 @@ def test_launch_from_install_folder_uses_dir():
     assert text[0] == f"MODEL NEW DIR {run.parent} T"
     assert text[2] == f"REPORT {run.parent / 'g.dat'} {run.parent / 'out.csv'}"
     assert {"GEOM001.DAT", "out.csv"} <= set(r.created_or_modified)
+
+
+# What the laptop showed in 0.2.4: SOLVSCR idle (0.1 s CPU in 180 s), nothing
+# written. Here the "solver" shows a real Windows message box and waits.
+MSGBOX = r'''
+import ctypes, sys
+from pathlib import Path
+(Path(sys.argv[1]).parent / "MATRX001.DAT").write_bytes(b"m")
+ctypes.windll.user32.MessageBoxW(0, "Unit 4=FORCE001.DAT  IO-09 No such file",
+                                 "STRAP solver - probe", 0x10)
+'''
+
+
+def test_stall_captures_window_text_and_screenshot_before_ending():
+    exe = _install("msg", MSGBOX)
+    run = _model("msg", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
+    r = run_stbatch(run, exe, cwd=run.parent, idle_s=4, **FAST)
+    assert r.status == "stalled" and r.stall_kind == "waiting_for_input", r.summary()
+    box = [w for w in r.windows if w.get("title") == "STRAP solver - probe"]
+    assert box and "IO-09 No such file" in "\n".join(box[0]["texts"])
+    shot = Path(box[0]["screenshot"])
+    assert shot.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" and shot.parent == run.parent
+    assert "IO-09" in r.error_text["window: STRAP solver - probe"]
+    assert r.ended_processes and "waiting for input" in r.problems[0]
+
+
+def test_capture_can_be_switched_off():
+    exe = _install("msg_off", MSGBOX)
+    run = _model("msg_off", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
+    r = run_stbatch(run, exe, cwd=run.parent, idle_s=4, capture=False, **FAST)
+    assert r.status == "stalled" and r.windows == [] and r.ended_processes
