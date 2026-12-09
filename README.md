@@ -125,6 +125,12 @@ waits. Only processes that did not exist before the run are ever ended. Every
 result lists `processes_seen` (which STRAP programs ran, when, CPU seconds) and
 `last_file_change_s`, so a stopped solution shows how far it got.
 
+While STBatch runs, the runner reads the text of the run's windows on every
+poll; a new or changed window is added to `timeline` with a screenshot (as it
+happens, not at the end). A message box ends the wait after 5 s
+(`stall_kind: message_box`); idle processes with no file or window change after
+30 s (`waiting_for_input`); `STRAP_MCP_IDLE_S` remains the limit for busy ones.
+
 Before it ends a stuck run, or a solver window left open after the results, the
 runner records the windows of the processes that run started: title, text of
 the standard controls (message boxes) and a PNG screenshot in the model folder

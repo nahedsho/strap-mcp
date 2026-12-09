@@ -37,6 +37,42 @@ def capture_windows(pids: set[int] | list[int], folder: Path, tag: str = "stbatc
         return [{"error": f"window capture failed: {type(exc).__name__}: {exc}"}]
 
 
+def list_windows(pids: set[int] | list[int]) -> list[dict]:
+    """Title, class and control texts of the visible windows of ``pids`` - no
+    screenshot, cheap enough to call on every poll. Entries carry ``hwnd`` for
+    :func:`screenshot`. Never raises."""
+    if sys.platform != "win32" or not pids:
+        return []
+    try:
+        return _capture(set(pids), Path("."), "", False)
+    except Exception:
+        return []
+
+
+def screenshot(entry: dict, path: Path) -> str | None:
+    """PNG of the window in ``entry`` (from :func:`list_windows`); the path or None."""
+    if sys.platform != "win32" or "hwnd" not in entry:
+        return None
+    try:
+        return str(path) if _screenshot(entry["hwnd"], path) else None
+    except Exception:
+        return None
+
+
+def window_key(windows: list[dict]) -> tuple:
+    """Comparable state of the windows (to notice a change)."""
+    return tuple(sorted((w.get("pid", 0), w.get("class", ""), w.get("title", ""),
+                         tuple(w.get("texts", []))) for w in windows))
+
+
+def is_message_box(entry: dict) -> bool:
+    return entry.get("class") == "#32770"                 # standard Windows dialog
+
+
+def public(entry: dict) -> dict:
+    return {k: v for k, v in entry.items() if k != "hwnd"}
+
+
 def window_text_summary(windows: list[dict]) -> dict[str, str]:
     """``{"window: <title>": "<control texts>"}`` for error_text."""
     out: dict[str, str] = {}
@@ -114,7 +150,9 @@ def _capture(pids: set[int], folder: Path, tag: str, screenshots: bool) -> list[
         user32.GetWindowRect(hwnd, ctypes.byref(rect))
         entry = {"pid": owner(hwnd), "title": text_of(hwnd), "class": class_of(hwnd),
                  "texts": texts, "size": [rect.right - rect.left, rect.bottom - rect.top]}
-        if screenshots:
+        if not screenshots:
+            entry["hwnd"] = hwnd
+        else:
             path = folder / f"{tag}_{stamp}_window{i + 1}.png"
             try:
                 if _screenshot(hwnd, path):

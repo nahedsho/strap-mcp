@@ -26,7 +26,15 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .wincapture import capture_windows, window_text_summary
+from .wincapture import (
+    capture_windows,
+    is_message_box,
+    list_windows,
+    public,
+    screenshot,
+    window_key,
+    window_text_summary,
+)
 
 
 @dataclass
@@ -253,7 +261,8 @@ class RunResult:
     ended_processes: list[dict] = field(default_factory=list)  # ended by the runner
     last_file_change_s: float | None = None                   # seconds after start
     windows: list[dict] = field(default_factory=list)          # captured before ending
-    stall_kind: str | None = None                              # waiting_for_input | busy
+    stall_kind: str | None = None             # message_box | waiting_for_input | busy
+    timeline: list[dict] = field(default_factory=list)         # windows as they changed
 
     @property
     def outputs(self) -> list[str]:
@@ -280,6 +289,7 @@ class RunResult:
             "last_file_change_s": self.last_file_change_s,
             "stall_kind": self.stall_kind,
             "windows": self.windows,
+            "timeline": self.timeline,
         }
 
 
@@ -352,12 +362,22 @@ def run_stbatch(
     end_processes: bool = True,
     launch_dir: Path | None = None,
     capture: bool = True,
+    idle_quick_s: float = 30.0,
+    msgbox_grace_s: float = 5.0,
+    shot_every_s: float = 10.0,
+    max_shots: int = 20,
 ) -> RunResult:
     """Run ``stbatch <run_file>`` and decide when the job is over.
 
-    Progress is judged from files only: the solver window keeps using CPU
-    while it waits (laptop: SOLVSCR.exe open for minutes, nothing written), so
-    CPU time is reported but is not progress.
+    Progress = files changing or the text of the run's windows changing (read
+    on every poll). CPU alone is not progress, but idle CPU shortens the wait.
+    With ``capture`` every new or changed window is recorded in ``timeline``
+    with a screenshot (at most one per ``shot_every_s`` per window).
+
+    Early decisions: a message box that stays ``msgbox_grace_s`` -> stalled
+    (``message_box``); nothing changed for ``idle_quick_s`` while the
+    processes use no CPU -> stalled (``waiting_for_input``); ``idle_s`` is the
+    limit for processes that keep using CPU without writing anything.
 
     * completed - STBatch and every STRAP process it started have ended and
       the folder is quiet for ``settle_s``; or, with SOLVE, a fresh
@@ -404,6 +424,12 @@ def run_stbatch(
     seen: dict[int, dict] = {}
     ended: list[dict] = []
     windows: list[dict] = []
+    timeline: list[dict] = []
+    last_win_key: object = None
+    last_shot: dict[tuple, float] = {}
+    shots = 0
+    msgbox_since: float | None = None
+    stall_kind: str | None = None
     cpu_total = cpu_at_change = 0.0
     notes: list[str] = []
     while True:
@@ -411,8 +437,8 @@ def run_stbatch(
         if returncode is None:
             returncode = proc.poll()
         now = time.monotonic()
-        ours = {pid: v for pid, v in list_processes(watch).items()
-                if pid not in before_pids and pid != proc.pid}
+        procs = list_processes(watch)
+        ours = {pid: v for pid, v in procs.items() if pid not in before_pids and pid != proc.pid}
         for pid, (name, cpu) in ours.items():
             entry = seen.setdefault(pid, {"pid": pid, "name": name,
                                           "first_seen_s": round(now - t0, 1)})
@@ -422,10 +448,17 @@ def run_stbatch(
         if returncode is None:
             LIVE_PIDS[proc.pid] = Path(str(exe)).name
         files = _snapshot(directory, run_file.name)
-        cpu_total = sum(cpu for _, cpu in ours.values())
-        if files != last_files:
-            last_files, last_change, cpu_at_change = files, now, cpu_total
+        cpu_total = sum(cpu for pid, (_, cpu) in procs.items() if pid in ours or pid == proc.pid)
+        wins = list_windows(set(LIVE_PIDS)) if capture else []
+        win_key = window_key(wins)
+        if win_key != last_win_key and wins:
+            shots += _record(wins, timeline, last_shot, now - t0, directory, run_file.stem,
+                             shot_every_s, max_shots - shots)
+        if files != last_files or win_key != last_win_key:
+            last_files, last_win_key, last_change, cpu_at_change = files, win_key, now, cpu_total
         quiet = now - last_change
+        boxes = [w for w in wins if is_message_box(w)]
+        msgbox_since = (msgbox_since or now) if boxes else None
         if returncode is not None and not ours and quiet >= settle_s:
             break
         solved = plan.solve and any(_SOLVED_FILE.match(n) for n, st in files.items()
@@ -444,14 +477,21 @@ def run_stbatch(
         if now >= deadline:
             status = "timeout"
             break
+        alive = bool(ours) or returncode is None
+        if alive and msgbox_since is not None and now - msgbox_since >= msgbox_grace_s:
+            status, stall_kind = "stalled", "message_box"
+            break
+        if alive and quiet >= idle_quick_s and cpu_total - cpu_at_change < 0.5:
+            status, stall_kind = "stalled", "waiting_for_input"
+            break
         if quiet >= idle_s:
             status = "stalled"
             break
 
-    stall_kind = None
     if status in ("stalled", "timeout") and (ours or returncode is None):
-        idle_cpu = cpu_total - cpu_at_change
-        stall_kind = "waiting_for_input" if idle_cpu < 0.05 * max(quiet, 1.0) else "busy"
+        if stall_kind is None:
+            idle_cpu = cpu_total - cpu_at_change
+            stall_kind = "waiting_for_input" if idle_cpu < 0.05 * max(quiet, 1.0) else "busy"
         if capture:
             windows = capture_windows(set(LIVE_PIDS), directory, run_file.stem)
         if end_processes:
@@ -480,10 +520,14 @@ def run_stbatch(
                          "properties); see processes_seen for which solver stages ran, and "
                          "error_text.")
     if status == "stalled":
-        why = ("the STRAP processes were idle (almost no CPU): waiting for input - a "
-               "message box or a click" if stall_kind == "waiting_for_input" else
-               "the STRAP processes kept using CPU without writing anything")
-        notes.insert(0, f"no file changed for {idle_s:g} s and no results; {why}. "
+        why = {"message_box": "a STRAP message box is waiting for a click (text in windows "
+                              "and error_text)",
+               "waiting_for_input": "the STRAP processes were idle (almost no CPU): waiting "
+                                    "for input or stuck",
+               }.get(stall_kind or "", "the STRAP processes kept using CPU without writing "
+                                       "anything")
+        notes.insert(0, f"stopped after {quiet:.0f} s without progress and no results; "
+                        f"{why}. "
                         "See windows (title, text, screenshot) for what was on screen. "
                         + ("The processes this run started were ended." if ended else
                            "The processes were left open."))
@@ -503,7 +547,32 @@ def run_stbatch(
     result.last_file_change_s = round(last_change - t0, 1)
     result.windows = windows
     result.stall_kind = stall_kind
+    result.timeline = timeline
     return result
+
+
+def _record(wins: list[dict], timeline: list[dict], last_shot: dict[tuple, float], t: float,
+            folder: Path, stem: str, every_s: float, shots_left: int) -> int:
+    """Append new or changed windows to ``timeline`` with a screenshot (at most
+    one per ``every_s`` per window); returns the number of screenshots taken."""
+    taken = 0
+    latest: dict[tuple, tuple] = {}
+    for e in timeline:
+        latest[(e.get("pid"), e.get("class"))] = (e.get("title"), tuple(e.get("texts", [])))
+    for i, w in enumerate(wins):
+        ident = (w.get("pid"), w.get("class"))
+        state = (w.get("title"), tuple(w.get("texts", [])))
+        if latest.get(ident) == state:
+            continue
+        rec = {"t_s": round(t, 1), **public(w)}
+        if taken < shots_left and t - last_shot.get(ident, -1e9) >= every_s:
+            shot = screenshot(w, folder / f"{stem}_t{int(t):04d}s_w{i + 1}.png")
+            if shot:
+                rec["screenshot"] = shot
+                last_shot[ident] = t
+                taken += 1
+        timeline.append(rec)
+    return taken
 
 
 def assembly_progress(windows: list[dict]) -> tuple[int, int] | None:
