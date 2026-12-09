@@ -328,3 +328,13 @@ def test_capture_can_be_switched_off():
     run = _model("msg_off", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
     r = run_stbatch(run, exe, cwd=run.parent, idle_s=4, capture=False, **FAST)
     assert r.status == "stalled" and r.windows == [] and r.ended_processes
+
+
+def test_assembly_progress_from_the_laptop_window():
+    """Texts captured on the laptop (MCP_test11): assembly done, nothing after."""
+    from strap_mcp.stbatch import assembly_progress
+    texts = ["Matrix assembly and decomposition stage", "Nodal bandwith:", "1230", ",optimised",
+             "41", "D.o.f. bandwidth:", "125", "Total no. of d.o.f.:", "3689",
+             "Creating matrix d.o.f", "3689", "out of", "3689"]
+    assert assembly_progress([{"title": "STRAP solver - CP test11", "texts": texts}]) == (3689, 3689)
+    assert assembly_progress([{"title": "x", "texts": ["OK"]}]) is None
