@@ -85,8 +85,36 @@ otherwise from a list of common folders (`C:\STRAP`, `C:\STRAP1`, `C:\ATIR`, …
 | `STRAP_MCP_READ_ONLY=1` | refuse every write and every STBatch run |
 | `STRAP_MCP_DRY_RUN=1` | write files but never execute STBatch; previews INI edits |
 | `STRAP_MCP_TIMEOUT_S` | max seconds per STBatch run (default 3600) |
+| `STRAP_MCP_IDLE_S` | no CPU or file activity this long → `stalled` (default 180) |
 
-## Tools (27)
+### How a run is judged
+
+STBatch is a Windows GUI program: it can return while the solver keeps running
+in other processes, its return code means nothing, and input errors open a
+message box that waits for a click. `strap_run` therefore waits until every
+STRAP process the run started has ended and the folder is quiet, then reports:
+
+| status | meaning |
+|---|---|
+| `completed` | done; no error file, every REPORT output written, and with SOLVE a fresh `RESLTnnn.DAT` |
+| `failed` | finished, but an `ERR*.LST` has text (shown cleaned in `error_text`), an output is missing, or SOLVE produced no `RESLTnnn.DAT` |
+| `stalled` | STRAP still open but idle for `STRAP_MCP_IDLE_S` — usually a message box; look at the screen |
+| `timeout` | still busy after `STRAP_MCP_TIMEOUT_S` |
+| `refused` | not started: an input file is missing or a REPORT would open a file dialog |
+
+`FORCEnnn.DAT`/`MATRXnnn.DAT` without `RESLTnnn.DAT` means the stiffness matrix
+was assembled but the solution did not finish — usually an unstable model.
+
+### Model type
+
+A `REPLACE` geometry file is read as a **space** model. Slabs and grids in the
+X1–X2 plane need `model_type="GRID"` in `strap_render_geometry` (STRAP logs this
+as `MODEL GRID` under `/ JOINT COORDINATES`); otherwise pinned columns leave the
+model unstable and SOLVE gives no results. To copy or rebuild an existing model
+use `strap_geoin_to_geometry`, which replays its whole `GEOINnnn.DAT` (units and
+model type included) instead of re-typing lines.
+
+## Tools (28)
 
 **Session & licence** — `strap_health`, `atir_confirm_licence`
 
@@ -97,11 +125,16 @@ otherwise from a list of common folders (`C:\STRAP`, `C:\STRAP1`, `C:\ATIR`, …
 - `strap_render_loads`, `strap_render_run_file`, `strap_render_report`
 - `strap_run`, `strap_solve_and_report` — run STBatch (licence declaration)
 - `strap_list_models` — model numbers and their files
-- `strap_read_geoin` — read a model's geometry command log
+- `strap_read_geoin` — read a model's geometry command log (summary incl.
+  units and model type; lines paged with `next_offset`)
+- `strap_geoin_to_geometry` — replay a GEOIN log as a batch geometry file that
+  rebuilds the model
 - `strap_export` — STAAD `.std`, StruCAD `.snf`, SDNF `.sdn` export (licence
   declaration)
 - `strap_verify_install` — automated live checks for contributors (licence
-  declaration)
+  declaration): new model + solve + report, ADD edit, a `MODEL GRID` grid, and
+  an equilibrium check (reactions read back = applied load); the bad-input case
+  (message box) only with `include_error_case=true`
 
 **AutoSTRAP (DXF → STRAP)**
 - `autostrap_read_drawing` — units, extent, layers, suggested layer roles

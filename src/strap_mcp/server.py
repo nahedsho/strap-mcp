@@ -12,11 +12,14 @@ speaks MCP over stdio (default for Claude Desktop / MCP clients).
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from pydantic import ValidationError
 
 from . import __version__, licence
 from .atirini import (
@@ -38,6 +41,7 @@ from .dxf2strap import suggest_roles
 from .dxfgeom import read_drawing
 from .geoin import read_geoin
 from .geometry import (
+    VERIFIED_MODEL_TYPES,
     Copy,
     GeometryFile,
     Joint,
@@ -48,6 +52,7 @@ from .geometry import (
     Restraint,
     Spring,
 )
+from .lenient import describe_errors
 from .loads import (
     BeamLoad,
     Combination,
@@ -98,11 +103,53 @@ def _resolve_dir(path: str | None) -> Path:
     return Path(path) if path else _cfg().model_dir
 
 
-def _json_list(text: str, model_cls):
-    data = json.loads(text) if isinstance(text, str) else text
-    if not isinstance(data, list):
-        raise ValueError(f"expected a JSON list of {model_cls.__name__}")
-    return [model_cls(**item) for item in data]
+JsonList = str | list | dict | None
+
+
+def _as_list(value: JsonList, what: str = "items") -> list:
+    """Accept a JSON string, a list, a single object, or nothing."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{what}: not valid JSON ({exc.msg} at char {exc.pos})") from exc
+    if isinstance(value, dict):
+        return [value]
+    if not isinstance(value, list):
+        raise ValueError(f"{what}: expected a list, got {type(value).__name__}")
+    return value
+
+
+def _json_list(value: JsonList, model_cls):
+    items = _as_list(value, model_cls.__name__)
+    if model_cls in (str, dict):
+        return items
+    out = []
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"{model_cls.__name__} item {i}: expected an object, got {item!r}. "
+                             f"Accepted fields: {model_cls.accepted_fields()}")
+        try:
+            out.append(model_cls(**item))
+        except ValidationError as exc:
+            raise ValueError(describe_errors(model_cls, exc, f"item {i}")) from exc
+    return out
+
+
+def _friendly(fn):
+    """Return input problems as {ok: False, error: ...} instead of raising."""
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> dict:
+        try:
+            return fn(*args, **kwargs)
+        except ValidationError as exc:
+            return {"ok": False, "error": "; ".join(e["msg"] for e in exc.errors())}
+        except (ValueError, KeyError, TypeError) as exc:
+            msg = f"missing field {exc}" if isinstance(exc, KeyError) else str(exc)
+            return {"ok": False, "error": msg}
+    return wrapper
 
 
 def _write_generated(path: Path, text: str) -> bool:
@@ -167,11 +214,12 @@ def strap_list_models(model_dir: str | None = None) -> dict:
     "Read a STRAP geometry command file: a model's GEOINnnn.DAT (STRAP's text log "
     "of every geometry command, the readable source of truth for its geometry) or "
     "any batch GEOM file. Give 'path', or 'model' number (+ model_dir). Returns a "
-    "summary (headers, joint/member counts) and, with include_lines, the sections."
+    "summary (headers, joint/member counts) and, with include_lines, the sections "
+    "(paged: max_lines per call, continue with next_offset)."
 ))
 def strap_read_geoin(path: str | None = None, model: int | None = None,
                      model_dir: str | None = None, include_lines: bool = False,
-                     max_lines: int = 400) -> dict:
+                     max_lines: int = 400, offset: int = 0) -> dict:
     if path:
         target = Path(path)
     elif model is not None:
@@ -187,17 +235,60 @@ def strap_read_geoin(path: str | None = None, model: int | None = None,
         return {"error": str(exc), "path": str(target)}
     out = {"path": str(target), "summary": geo.summary()}
     if include_lines:
-        budget = max_lines
-        sections = []
-        for sec in geo.nonempty():
-            if budget <= 0:
-                out["truncated"] = True
-                break
-            sections.append({"header": sec.header, "canonical": sec.canonical,
-                             "lines": sec.lines[:budget]})
-            budget -= len(sec.lines)
+        # header-only commands (/ UNITS ...) take one slot with no line
+        flat = [(i, sec.header, sec.canonical, ln) for i, sec in enumerate(geo.nonempty())
+                for ln in (sec.lines or [None])]
+        window = flat[offset:offset + max_lines]
+        sections: list[dict] = []
+        last = None
+        for i, header, canonical, ln in window:
+            if i != last:
+                sections.append({"header": header, "canonical": canonical, "lines": []})
+                last = i
+            if ln is not None:
+                sections[-1]["lines"].append(ln)
+        out.update(total_lines=len(flat), offset=offset, returned_lines=len(window))
+        if offset + max_lines < len(flat):
+            out["truncated"] = True
+            out["next_offset"] = offset + max_lines
         out["sections"] = sections
     return out
+
+
+@server.tool(description=(
+    "Turn a model's GEOINnnn.DAT (or any geometry log) into a batch geometry file "
+    "that rebuilds the whole model: every session in order, comments dropped, first "
+    "line REPLACE, the model type line (e.g. MODEL GRID) kept. Use this instead of "
+    "re-typing GEOIN lines when copying or rebuilding a model; then run it with "
+    "'MODEL NEW <title>' + 'GEOM <output_name>'. Give 'path', or 'model' (+ model_dir); "
+    "the file is written to model_dir (or output_dir)."
+))
+def strap_geoin_to_geometry(path: str | None = None, model: int | None = None,
+                            model_dir: str | None = None, output_dir: str | None = None,
+                            output_name: str = "geom_from_geoin.dat") -> dict:
+    if path:
+        target = Path(path)
+    elif model is not None:
+        target = _resolve_dir(model_dir) / f"GEOIN{model:03d}.DAT"
+    else:
+        return {"ok": False, "error": "give 'path' or 'model'"}
+    if Path(output_name).name != output_name or " " in output_name:
+        return {"ok": False, "error": "output_name must be a plain file name without spaces"}
+    try:
+        geo = read_geoin(licence.guard_path(target))
+    except licence.ProtectedFileError as exc:
+        return {"ok": False, "error": str(exc)}
+    except OSError as exc:
+        return {"ok": False, "error": str(exc), "path": str(target)}
+    text = geo.render(mode="REPLACE")
+    out_path = _workspace(_resolve_dir(output_dir or model_dir)) / output_name
+    written = _write_generated(out_path, text)
+    result = {"ok": True, "source": str(target), "path": str(out_path), "written": written,
+              "summary": geo.summary(), "lines": text.count("\n")}
+    if geo.model_type is None:
+        result["note"] = ("no MODEL line in this log: STRAP will read the file as a SPACE "
+                          "model. If the original is a grid/slab model, add MODEL GRID.")
+    return result
 
 
 @server.tool(description=(
@@ -209,29 +300,38 @@ def strap_read_geoin(path: str | None = None, model: int | None = None,
     "RECT|L|T|I|PIPE|TUBE|CIRC|U and dims {H2,H3,T1..T5,L1..L3} (+ j, sf, sf2, "
     "sf3, rotate, mat); property_units e.g. 'CM'. copies: [{ref_node, to:[x,y,z] "
     "or to_node, elem_inc, node_inc, nodes}]. rotations: [{beta, members}]. "
-    "Returns text + path."
+    "Each list may be a JSON array or a JSON string. Field names: joints "
+    "{no, x, y, z}; members {no, ja, jb, jc?, angle?}; restraints {codes "
+    "['X1'..'X6'] or 'X1 X2 X3', nodes [1, '5 TO 9']}; materials {name, e?, "
+    "density?, pr?}; properties {no, kind, ...}; property_groups ['1 1 TO 10']. "
+    "model_type: a REPLACE file is read as a SPACE model unless you give one; "
+    "use 'GRID' for slabs/grids in the X1-X2 plane (as STRAP logs 'MODEL GRID'). "
+    "When rebuilding from GEOIN, copy its summary.model_type. "
+    "Returns text + path, or {ok: false, error} naming the bad field."
 ))
+@_friendly
 def strap_render_geometry(
     mode: str = "REPLACE",
     coord2d: bool = False,
-    joints: str = "[]",
-    members: str = "[]",
-    restraints: str = "[]",
-    materials: str = "[]",
-    properties: str = "[]",
-    property_groups: str = "[]",
-    springs: str = "[]",
-    releases: str = "[]",
-    copies: str = "[]",
-    rotations: str = "[]",
+    model_type: str | None = None,
+    joints: JsonList = None,
+    members: JsonList = None,
+    restraints: JsonList = None,
+    materials: JsonList = None,
+    properties: JsonList = None,
+    property_groups: JsonList = None,
+    springs: JsonList = None,
+    releases: JsonList = None,
+    copies: JsonList = None,
+    rotations: JsonList = None,
     property_units: str | None = None,
-    sections: str = "[]",
+    sections: JsonList = None,
     model_dir: str | None = None,
 ) -> dict:
     directory = _resolve_dir(model_dir)
     geom = GeometryFile(mode=mode)
 
-    geom.add_joints(_json_list(joints, Joint), coord2d=coord2d)
+    geom.add_joints(_json_list(joints, Joint), coord2d=coord2d, model_type=model_type)
     geom.add_members(_json_list(members, Member))
     geom.add_restraints(_json_list(restraints, Restraint))
     geom.add_materials(_json_list(materials, Material))
@@ -239,41 +339,60 @@ def strap_render_geometry(
     geom.add_springs(_json_list(springs, Spring))
     geom.add_releases(_json_list(releases, Release))
     geom.add_copies(_json_list(copies, Copy))
-    geom.add_member_rotations([(r["beta"], r["members"]) for r in _json_list(rotations, dict)])
-    geom.add_property_groups(_json_list(property_groups, str))
+    geom.add_member_rotations([(r["beta"], _as_list(r["members"], "rotations.members")
+                                if not isinstance(r["members"], (str, int)) else [r["members"]])
+                               for r in _json_list(rotations, dict)])
+    geom.add_property_groups([str(x) for x in _json_list(property_groups, str)])
     for raw in _json_list(sections, dict):
-        geom.section(raw["header"], raw["lines"])
+        geom.section(raw["header"], _as_list(raw.get("lines"), "sections.lines")
+                     if not isinstance(raw.get("lines"), str) else raw["lines"])
 
     text = geom.render()
     path = _workspace(directory) / "geom_in.dat"
+    warnings: list[str] = []
+    if mode.upper() == "REPLACE" and not model_type and " MODEL " not in f" {text.upper()}":
+        warnings.append("no model_type: STRAP reads a REPLACE file as a SPACE model; slabs or "
+                        "grids on pinned supports are then unstable and SOLVE gives no results. "
+                        "Pass model_type='GRID' for those.")
+    elif model_type and model_type.strip().upper() not in VERIFIED_MODEL_TYPES:
+        warnings.append(f"model_type {model_type.upper()!r} is not verified (only "
+                        f"{sorted(VERIFIED_MODEL_TYPES)} has been seen in STRAP's own GEOIN)")
     return {"text": text, "path": str(path), "written": _write_generated(path, text),
-            "mode": mode, "coord2d": coord2d}
+            "mode": mode, "coord2d": coord2d, "model_type": model_type, "warnings": warnings}
 
 
 @server.tool(description=(
     "Render a STRAP batch load file (ASCII + load cases + / END STATIC). "
+    "beam_loads items: {kind 'UNIF'|'CONC'|..., direction 'FX3', magnitude, "
+    "global_axis, members [ids or 'a TO b'] or a single 'a TO b' string}. "
     "Pass a JSON array of load cases: each has 'title' plus optional "
     "beam_loads/joint_loads/displacements/pressures/combinations/global_loads. "
+    "pressures items: {magnitude, elements ['163 TO 1304'], direction 'FX3P', "
+    "global_axis}; for gravity on slabs set direction 'FX3P' and global_axis true "
+    "(STRAP itself writes 'FX3P GL'): local pressure follows each element's normal, "
+    "which flips with the node order. "
     "Returns text + path."
 ))
-def strap_render_loads(cases_json: str = "[]", model_dir: str | None = None) -> dict:
+@_friendly
+def strap_render_loads(cases_json: JsonList = None, model_dir: str | None = None) -> dict:
     directory = _resolve_dir(model_dir)
-    raw = json.loads(cases_json)
-    if not isinstance(raw, list):
-        raise ValueError("cases_json must be a JSON list of load cases")
+    raw = _as_list(cases_json, "cases_json")
 
     loads = LoadsFile()
     for item in raw:
+        if not isinstance(item, dict) or "title" not in item:
+            raise ValueError("each load case needs a 'title' (plus optional beam_loads, "
+                             "joint_loads, displacements, pressures, combinations, global_loads)")
         case = loads.add_case(item["title"])
         if item.get("beam_loads"):
-            loads.beam_loads(case, [BeamLoad(**b) for b in item["beam_loads"]])
+            loads.beam_loads(case, _json_list(item["beam_loads"], BeamLoad))
         if item.get("joint_loads"):
-            loads.joint_loads(case, [JointLoad(**j) for j in item["joint_loads"]])
+            loads.joint_loads(case, _json_list(item["joint_loads"], JointLoad))
         if item.get("displacements"):
-            loads.displacements(case, [SupportDisplacement(**d) for d in item["displacements"]])
+            loads.displacements(case, _json_list(item["displacements"], SupportDisplacement))
         if item.get("pressures"):
-            loads.pressures(case, [Pressure(**p) for p in item["pressures"]])
-        for comb in item.get("combinations", []):
+            loads.pressures(case, _json_list(item["pressures"], Pressure))
+        for comb in _as_list(item.get("combinations"), "combinations"):
             loads.combination(case, Combination(**comb))
         if item.get("global_loads"):
             loads.add(case, "/ GLOBAL LOADS", item["global_loads"])
@@ -285,8 +404,11 @@ def strap_render_loads(cases_json: str = "[]", model_dir: str | None = None) -> 
 
 @server.tool(description=(
     "Render a STBatch run file. model is CURRENT, NEW or a model number; "
-    "solve=true instructs STBatch to solve; reports are [report_file, output_file] pairs."
+    "solve=true instructs STBatch to solve; reports: list of [report_file, output_file] "
+    "pairs, {report_file, output_file} objects, or 'report_file output_file' strings. "
+    "Always give a fixed output file name (a '*.ext' name opens a file dialog)."
 ))
+@_friendly
 def strap_render_run_file(
     model: str = "CURRENT",
     title: str | None = None,
@@ -294,11 +416,20 @@ def strap_render_run_file(
     geom: str | None = None,
     loads: str | None = None,
     solve: bool = False,
-    reports: str = "[]",
+    reports: JsonList = None,
     model_dir: str | None = None,
 ) -> dict:
     base = _resolve_dir(model_dir)
-    rep_specs = [ReportSpec(**r) for r in json.loads(reports)]
+    rep_specs = []
+    for r in _as_list(reports, "reports"):
+        if isinstance(r, dict):
+            rep_specs.append(ReportSpec(report_file=r["report_file"], output_file=r["output_file"]))
+        elif isinstance(r, (list, tuple)) and len(r) == 2:
+            rep_specs.append(ReportSpec(str(r[0]), str(r[1])))
+        elif isinstance(r, str) and len(r.split()) == 2:
+            rep_specs.append(ReportSpec(*r.split()))
+        else:
+            raise ValueError(f"report {r!r}: give [report_file, output_file]")
     run = RunFile(
         model=model,
         title=title,
@@ -326,8 +457,13 @@ def strap_render_report(selection: str = "full", model_dir: str | None = None) -
 
 
 @server.tool(description=(
-    "Run STBatch on a run file (text or path). Enforces read_only/dry_run. "
-    "After running, reads back produced error files (ERR*.LST) and report outputs."
+    "Run STBatch on a run file. Waits for the whole job (STBatch is a GUI program "
+    "and the solution continues in other STRAP processes), then reports status: "
+    "completed (every REPORT output and, with SOLVE, result files exist), failed "
+    "(missing outputs or ERR*.LST - text included), stalled (nothing progressing: "
+    "usually a STBatch message box waiting for a click - look at the screen), "
+    "timeout, or refused (pre-check failed: missing input files or a dialog-opening "
+    "'*.ext' report). Needs a licence declaration; honours read_only/dry_run."
 ))
 def strap_run(run_file_text: str, model_dir: str | None = None) -> dict:
     cfg = _cfg()
@@ -355,10 +491,10 @@ def strap_run(run_file_text: str, model_dir: str | None = None) -> dict:
         needs["run_file"] = str(run_path)
         return needs
 
-    result = run_stbatch(run_path, cfg.stbatch_exe, cwd=directory, timeout_s=cfg.timeout_s)
+    result = run_stbatch(run_path, cfg.stbatch_exe, cwd=directory, timeout_s=cfg.timeout_s,
+                         idle_s=cfg.idle_s)
     summary = result.summary()
-    # Only report *fresh* error files (written by this run), not stale ones.
-    summary["errors"] = _read_fresh_errors(directory, result.fresh_errors)
+    # error_text holds only error files written by this run, not stale ones.
     summary["model_dir"] = str(directory)
     return summary
 
@@ -849,13 +985,18 @@ def strap_export(format: str, model: str = "CURRENT", output_name: str | None = 
 @server.tool(description=(
     "Run the live verification matrix (Track B) against the installed STBatch in a "
     "fresh sub-folder of model_dir: B1 new model + geometry + loads + solve + report, "
-    "B3 deliberately bad geometry (error file naming), B6 edit the B1 model with an "
-    "ADD file. Records exit codes, created files, error files and the model number "
-    "STBatch assigned; writes verification_report.json. For contributors with a "
+    "B6 edit the B1 model with an ADD file, B7 a MODEL GRID plane grid (the model "
+    "type slabs need), and only with include_error_case=true "
+    "B3 deliberately bad geometry (STBatch then shows a message box that needs a "
+    "click). Records exit codes, created files, error files and the model number "
+    "STBatch assigned, and checks that the reactions read back add up to the applied "
+    "load; writes verification_report.json. ok = every solved step passed. "
+    "For contributors with a "
     "licensed or trial STRAP: requires a licence declaration. Never uses the "
     "dialog-opening '*.ext' report form."
 ))
-def strap_verify_install(model_dir: str | None = None, timeout_s: int = 600) -> dict:
+def strap_verify_install(model_dir: str | None = None, timeout_s: int = 600,
+                         include_error_case: bool = False) -> dict:
     cfg = _cfg()
     refusal = _executor_gate(cfg)
     if refusal:
@@ -864,7 +1005,9 @@ def strap_verify_install(model_dir: str | None = None, timeout_s: int = 600) -> 
         return {"ok": False, "error": "dry_run is enabled; verification must execute STBatch."}
     directory = _workspace(_resolve_dir(model_dir))
     try:
-        return {"ok": True, **run_verification(cfg.stbatch_exe, directory, timeout_s)}
+        report = run_verification(cfg.stbatch_exe, directory, timeout_s,
+                                  include_error_case, idle_s=cfg.idle_s)
+        return {"ok": report["all_ok"], **report}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -872,17 +1015,6 @@ def strap_verify_install(model_dir: str | None = None, timeout_s: int = 600) -> 
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
-def _read_fresh_errors(directory: Path, names: list[str]) -> list[dict[str, str]]:
-    """Read the contents of the error files *this run* wrote (not stale ones)."""
-    out = []
-    for name in names:
-        try:
-            out.append({"file": name, "text": (directory / name).read_text(errors="replace")[-2000:]})
-        except OSError:
-            out.append({"file": name, "text": ""})
-    return out
-
-
 def _report_delimiter() -> str:
     """The separator STRAP writes in delimited reports: strap.ini [MISC] Delimiter
     (an ASCII code) when readable, else the configured default."""

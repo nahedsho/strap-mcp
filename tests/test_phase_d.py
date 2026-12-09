@@ -257,7 +257,8 @@ def test_frame_plane_model(frame):
     assert (r["nodes"], r["beam_members"], r["supports"]) == (6, 7, 6)
     g = parse_geoin(m.geometry)
     assert m.geometry.splitlines()[:2] == ["REPLACE", "/ UNITS KN M"]
-    assert g.header_counts() == {"MATERIAL": 1, "JOINT COORDINATES": 1, "PROPERTIES TABLE": 1,
+    assert g.header_counts() == {"UNITS": 1, "MATERIAL": 1, "JOINT COORDINATES": 1,
+                                 "PROPERTIES TABLE": 1,
                                  "PROPERTY NUMBER": 1, "MEMBER INCIDENCES": 1, "RESTRAINTS": 1}
     assert all(ln.endswith("ANGLE 90") for ln in g.lines_for("MEMBER INCIDENCES"))
     assert "" not in m.geometry.splitlines()            # batch files allow no blank lines

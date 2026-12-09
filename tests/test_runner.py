@@ -1,0 +1,158 @@
+"""STBatch runner: GUI-program behaviour, with fake executables.
+
+STBatch "returns to Windows mode" (stbatch.chm): the launched process can exit
+while the solution continues in other processes, and input errors open message
+boxes that wait for a click. These tests reproduce both, plus the pre-checks.
+The fakes are Python scripts, so the watched process name is python.exe;
+processes that already existed (this test run) are ignored by the runner.
+"""
+
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from strap_mcp.stbatch import list_processes, parse_run_file, preflight, run_stbatch
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows process behaviour")
+
+TMP = Path(__file__).parent / "_tmp_runner"
+WATCH = frozenset({"python.exe"})
+FAST = {"settle_s": 0.8, "poll_s": 0.3, "watch": WATCH, "timeout_s": 60}
+
+# Launcher returns at once; a detached "solver" writes results after a delay.
+EARLY_RETURN = r'''
+import subprocess, sys
+from pathlib import Path
+run = Path(sys.argv[1])
+solver = Path(__file__).with_name("solver.py")
+subprocess.Popen([sys.executable, str(solver), str(run.parent)],
+                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+sys.exit(4360770)
+'''
+SOLVER = r'''
+import sys, time
+from pathlib import Path
+folder = Path(sys.argv[1])
+(folder / "GEOM001.DAT").write_bytes(b"g")
+time.sleep(3)
+(folder / "RESLT001.DAT").write_bytes(b"results")
+(folder / "out.csv").write_text("NODES\n1 , 0 , 0\n")
+'''
+# What the laptop showed for an unstable model: matrix assembled, no RESLT.
+NO_RESULTS = r'''
+import sys
+from pathlib import Path
+folder = Path(sys.argv[1]).parent
+for name in ("GEOM001.DAT", "FORCE001.DAT", "MATRX001.DAT"):
+    (folder / name).write_bytes(b"x")
+sys.exit(4360770)
+'''
+ERR_PADDED = r'''
+import sys
+from pathlib import Path
+folder = Path(sys.argv[1]).parent
+(folder / "ERR1.LST").write_text("1  A  0.1  I  0.002\x04" + " " * 56 + "\n")
+(folder / "ERR2.LST").write_text("")                     # empty: not an error
+'''
+HANGS = r'''
+import time
+time.sleep(600)          # like a message box waiting for a click
+'''
+
+
+def _install(name: str, script: str, extra: dict[str, str] | None = None) -> Path:
+    folder = TMP / name
+    folder.mkdir(parents=True)
+    (folder / "fake.py").write_text(script)
+    for fname, text in (extra or {}).items():
+        (folder / fname).write_text(text)
+    exe = folder / "STBatch.bat"
+    exe.write_text(f'@"{sys.executable}" "%~dp0fake.py" %*\r\n')
+    return exe
+
+
+def _model(name: str, run_text: str, inputs: tuple[str, ...] = ("g.dat",)) -> Path:
+    work = TMP / f"{name}_work"
+    work.mkdir(parents=True)
+    for n in inputs:
+        (work / n).write_text("REPLACE\n")
+    run = work / "run.dat"
+    run.write_text(run_text)
+    return run
+
+
+@pytest.fixture(autouse=True)
+def clean():
+    TMP.mkdir(exist_ok=True)
+    yield
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
+def test_parse_and_preflight(tmp_path=None):
+    plan = parse_run_file("MODEL NEW T\nGEOM g.dat\nLOADS\nSOLVE\nREPORT r.rpt out.csv\n"
+                          "REPORT x.rpt *.std head\nEND\n")
+    assert plan.inputs == ["g.dat", "r.rpt", "x.rpt"] and plan.solve
+    assert plan.report_outputs == ["out.csv"] and plan.prompting_reports
+    TMP.mkdir(exist_ok=True)
+    (TMP / "g.dat").write_text("x")
+    problems = preflight(plan, TMP)
+    assert "input file not found: r.rpt" in problems
+    assert any("file dialog" in p for p in problems)
+
+
+def test_waits_for_background_solver_and_ignores_returncode():
+    exe = _install("early", EARLY_RETURN, {"solver.py": SOLVER})
+    run = _model("early", "MODEL NEW T\nGEOM g.dat\nSOLVE\nREPORT g.dat out.csv\nEND\n")
+    r = run_stbatch(run, exe, cwd=run.parent, **FAST)
+    assert r.returncode == 4360770                    # the laptop's value: not a success signal
+    assert r.status == "completed" and r.ok, r.summary()
+    assert r.result_files == ["RESLT001.DAT"] and r.missing_outputs == []
+    assert r.seconds >= 3
+
+
+def test_solve_without_results_is_failure():
+    exe = _install("nores", NO_RESULTS)
+    run = _model("nores", "MODEL NEW T\nGEOM g.dat\nSOLVE\nEND\n")
+    r = run_stbatch(run, exe, cwd=run.parent, **FAST)
+    assert r.status == "failed" and not r.ok
+    assert r.missing_outputs == ["solution results (RESLTnnn.DAT)"]
+    assert r.result_files == ["FORCE001.DAT"]                # FORCE alone is not a solution
+    assert "did not finish" in r.problems[0] and "MODEL GRID" in r.problems[0]
+
+
+def test_error_files_are_cleaned_and_empty_ones_ignored():
+    exe = _install("err", ERR_PADDED)
+    run = _model("err", "MODEL NEW T\nGEOM g.dat\nEND\n")
+    r = run_stbatch(run, exe, cwd=run.parent, **FAST)
+    assert r.status == "failed" and r.fresh_errors == ["ERR1.LST"]
+    assert r.error_text == {"ERR1.LST": "1  A  0.1  I  0.002"}
+
+
+def test_message_box_like_hang_returns_stalled():
+    exe = _install("hang", HANGS)
+    run = _model("hang", "MODEL NEW T\nGEOM g.dat\nEND\n")
+    try:
+        r = run_stbatch(run, exe, cwd=run.parent, idle_s=4, **FAST)
+        assert r.status == "stalled" and not r.ok
+        assert r.seconds < 30 and r.still_running
+        assert "message box" in r.problems[0]
+    finally:
+        for pid in list_processes(WATCH):
+            if pid not in _BASELINE:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        time.sleep(0.5)
+
+
+def test_refused_before_launch():
+    exe = _install("never", "raise SystemExit('must not run')")
+    run = _model("missing", "MODEL NEW T\nGEOM nothere.dat\nEND\n", inputs=())
+    r = run_stbatch(run, exe, cwd=run.parent, **FAST)
+    assert r.status == "refused" and r.returncode is None
+    assert r.problems == ["input file not found: nothere.dat"]
+
+
+_BASELINE = set(list_processes(WATCH))

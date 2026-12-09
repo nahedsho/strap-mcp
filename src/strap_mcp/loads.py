@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import BaseModel
+from .lenient import Lenient
 
 # --- Documented section headers (batch-load file) -----------------------------
 BEAM_LOADS = "/ BEAM LOADS"
@@ -24,8 +24,12 @@ END_STATIC = "/ END STATIC"
 
 
 # --- Typed input models -------------------------------------------------------
-class BeamLoad(BaseModel):
+class BeamLoad(Lenient):
     """A beam load. ``kind`` = UNIF/U, SELF, CONC, DIST, TEMP, ..."""
+
+    ALIASES = {"members": ("member", "beams", "beam", "list", "elements"),
+               "magnitude": ("value", "w", "load"),
+               "global_axis": ("global", "glob")}
 
     kind: str = "UNIF"
     direction: str = "FX3"        # FX1/FX2/FX3, or X1..X3 for local
@@ -34,24 +38,31 @@ class BeamLoad(BaseModel):
     members: list[int | str] = []   # ints and/or range strings like "11 TO 15"
 
 
-class JointLoad(BaseModel):
+class JointLoad(Lenient):
     """A joint load: ``FX2  -0.8  N  10 12``."""
+
+    ALIASES = {"nodes": ("node", "joints", "list"), "magnitude": ("value", "load")}
 
     direction: str = "FX2"
     magnitude: float = 0.0
     nodes: list[int | str] = []
 
 
-class SupportDisplacement(BaseModel):
+class SupportDisplacement(Lenient):
     """A prescribed displacement: ``DX3  -0.01  N  1``."""
+
+    ALIASES = {"nodes": ("node", "joints", "list")}
 
     direction: str = "DX3"
     value: float = 0.0
     nodes: list[int | str] = []
 
 
-class Pressure(BaseModel):
+class Pressure(Lenient):
     """Element pressure: ``3.00  EL  1 TO 25``."""
+
+    ALIASES = {"elements": ("element", "list", "members"),
+               "magnitude": ("value", "load"), "global_axis": ("global", "glob")}
 
     magnitude: float = 0.0
     elements: list[int | str] = []
@@ -59,7 +70,7 @@ class Pressure(BaseModel):
     global_axis: bool = False
 
 
-class Combination(BaseModel):
+class Combination(Lenient):
     """A load combination: pairs of (load-case number, factor)."""
 
     factors: list[tuple[int, float]] = []
