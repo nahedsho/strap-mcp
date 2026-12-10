@@ -172,11 +172,10 @@ model unstable and SOLVE gives no results. To copy or rebuild an existing model
 use `strap_geoin_to_geometry`, which replays its whole `GEOINnnn.DAT` (units and
 model type included) instead of re-typing lines.
 
-### Command lines from the Command Mode manual (live check pending)
+### Command lines accepted by a licensed STRAP (syntax probe)
 
-These lines follow STRAP's Command Mode manual (`strcm.chm`). A run on a
-licensed STRAP still has to confirm them (kit: STBatch `MODEL NEW` + `GEOM`,
-then `LOADS`, then a GUI solve with known reaction sums):
+Built through STBatch (`MODEL NEW` + `GEOM`, then `LOADS`) with no errors, and
+read back from STRAP's own `GEOINnnn.DAT`:
 
 | Line | Meaning |
 |---|---|
@@ -191,9 +190,8 @@ then `LOADS`, then a GUI solve with known reaction sums):
 | `FX3 -3.0 N 5` | joint load |
 | `GLOB X3` + `DIST -0.3 COORD 0 0 P 8 0 P 0 4 BEAM` | area load that STRAP distributes to the beams |
 
-Until that run, treat T/L, TRIANGLE, point/partial loads and area loads as
-unverified; `COORD 2`/`MODEL GRID`, `TH`, `OFFS` and uniform `DIST GLOB FX3`
-come from STRAP's own GEOIN logs and earlier licensed runs.
+Reaction sums from a GUI solve (expected 14.0 / 12.0 / 9.6 t) still have to
+confirm how the partial load and the area load are read.
 
 ## Tools (32)
 

@@ -225,7 +225,7 @@ def test_server_writes_beamd_file(tmp_path_factory=None):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# --- lines in the strcm.chm syntax (live check on a licensed install pending) -------
+# --- lines accepted live by STRAP in the syntax probe (licensed install) ------------
 def test_builders_write_the_probe_lines():
     from strap_mcp.geometry import Element, GeometryFile, Member
     from strap_mcp.loads import BeamLoad, GlobalLoad, JointLoad, LoadsFile

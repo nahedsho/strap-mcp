@@ -70,8 +70,7 @@ class Member(Lenient):
 
 class Element(Lenient):
     """A plate element: 4 nodes -> under ``QUAD``, 3 nodes -> under ``TRIANGLE``
-    (headers from strcm.chm "Member incidences"; QUAD as in STRAP's own GEOIN,
-    TRIANGLE live check pending).
+    (headers from strcm.chm "Member incidences"; both accepted live).
 
     QUAD node order: n1/n4 and n2/n3 are diagonally opposite corners, e.g.
     (x0,y0) (x1,y0) (x0,y1) (x1,y1) - the order STRAP itself writes. Local x1

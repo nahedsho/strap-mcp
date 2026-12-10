@@ -978,7 +978,7 @@ def build_model(plan: Plan, opts: Options) -> Model:
             tf = opts.flange_thickness or opts.slab_thickness
             if plane and (fl or fr_) and tf:
                 # strcm.chm T/L: H2 = flange width, H3 = depth, T1 = web, T2 = flange
-                # thickness (x3 vertical in GRID, as for RECT). strcm.chm; live check pending.
+                # thickness (x3 vertical in GRID, as for RECT). Accepted live.
                 shape = "T" if fl and fr_ else "L"
                 h2 = m.width + fl + fr_
                 p = prop(("beam" + shape, round(m.width, 4), round(m.depth, 4), round(h2, 4),
@@ -1086,7 +1086,7 @@ def build_model(plan: Plan, opts: Options) -> Model:
                  [f"{p}  " + "  ".join(chunk) for p, ids in sorted(groups.items())
                   for chunk in _chunks(_ranges(ids))])
     incid = list(beam_lines)
-    if quad_lines:                       # header layout as STRAP writes it in its GEOIN
+    if quad_lines:                       # header layout as STRAP writes it / accepted live
         incid = (["BEAM"] if incid else []) + incid + ["QUAD"] + quad_lines
     geom.section("/ MEMBER INCIDENCES", incid)
     dofs = "X1  X2  X3  X4  X5  X6" if support == "fixed" else "X1  X2  X3"
