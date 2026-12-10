@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from strap_mcp import jobs, licence, stbatch
+from strap_mcp import jobs, stbatch
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows process behaviour")
 server = pytest.importorskip("strap_mcp.server")
@@ -42,15 +42,13 @@ def slow_install(monkeypatch):
     (work / "r.rpt").write_text("[REPORT]\n")
     (work / "GEOM001.DAT").write_bytes(b"g")                 # model 1 exists
     monkeypatch.setenv("STRAP_HOME", str(inst))
-    for var in ("STRAP_MCP_DRY_RUN", "STRAP_MCP_READ_ONLY", "STRAP_MCP_LICENCE"):
+    for var in ("STRAP_MCP_DRY_RUN", "STRAP_MCP_READ_ONLY"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(server.Config, "_discover", lambda self: setattr(self, "stbatch_exe", exe))
-    licence.declare("trial")
     yield work
     done = jobs.active()
     if done:
         done.done.wait(30)
-    licence.clear()
     shutil.rmtree(TMP, ignore_errors=True)
 
 

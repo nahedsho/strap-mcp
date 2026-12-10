@@ -14,7 +14,6 @@ from pathlib import Path
 
 import pytest
 
-from strap_mcp import licence
 from strap_mcp.verify import EXPORTS, export_run_file, kit_text, run_verification
 
 TMP = Path(__file__).parent / "_tmp_phase_f"
@@ -76,7 +75,6 @@ def fake_install():
         (inst / tpl).write_text("[REPORT]\n#_TITLE\n")
     yield inst, exe
     shutil.rmtree(TMP, ignore_errors=True)
-    licence.clear()
 
 
 def test_kit_files_are_packaged():
@@ -155,19 +153,13 @@ def test_export_run_file(fake_install):
 server = pytest.importorskip("strap_mcp.server")
 
 
-def test_tools_gated_by_licence(fake_install, monkeypatch):
+def test_tools_run_without_any_declaration(fake_install, monkeypatch):
     inst, exe = fake_install
     monkeypatch.setenv("STRAP_HOME", str(inst))
-    monkeypatch.delenv("STRAP_MCP_LICENCE", raising=False)
     monkeypatch.delenv("STRAP_MCP_DRY_RUN", raising=False)
     monkeypatch.delenv("STRAP_MCP_READ_ONLY", raising=False)
     monkeypatch.setattr(server.Config, "_discover", lambda self: setattr(self, "stbatch_exe", exe))
     work = TMP / "w"
-    r = server.strap_verify_install(model_dir=str(work))
-    assert r["ok"] is False and r["licence_declaration_required"]
-    r = server.strap_export("staad", "1", model_dir=str(work))
-    assert r["ok"] is False and r.get("licence_declaration_required")
-    licence.declare("trial")
     r = server.strap_verify_install(model_dir=str(work))
     assert r["ok"] and r["answers"]["model_new_number"] == 1 and r["answers"]["b1_ok"]
     r = server.strap_export("staad", "1", model_dir=str(work))

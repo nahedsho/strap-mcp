@@ -18,7 +18,6 @@ SRC = str(Path(__file__).resolve().parent.parent / "src")
 def _params() -> StdioServerParameters:
     env = dict(os.environ)
     env["PYTHONPATH"] = SRC + os.pathsep + env.get("PYTHONPATH", "")
-    env.pop("STRAP_MCP_LICENCE", None)
     return StdioServerParameters(command=sys.executable, args=["-m", "strap_mcp"], env=env)
 
 
@@ -46,8 +45,9 @@ def test_stdio_roundtrip():
         import shutil
         shutil.rmtree(folder, ignore_errors=True)
     assert out["server"] == "strap-mcp"
-    assert len(out["tools"]) == 32
-    for name in ("atir_confirm_licence", "autostrap_convert", "strap_export",
+    assert len(out["tools"]) == 31
+    assert "atir_confirm_licence" not in out["tools"]
+    for name in ("autostrap_convert", "strap_export",
                  "cros_section_properties"):
         assert name in out["tools"]
     text = out["props"].content[0].text

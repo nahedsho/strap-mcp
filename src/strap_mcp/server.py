@@ -3,8 +3,8 @@
 Registers tools for ATIR's products (STRAP, AutoSTRAP, CroSec, steel tables,
 BeamD/ColW/Found settings) that work through files and STBatch only. Every tool
 honours the safety flags in :class:`~strap_mcp.config.Config` (``read_only`` /
-``dry_run``); tools that launch ATIR programs also need a licence declaration
-(:mod:`strap_mcp.licence`), which is asked for, never checked.
+``dry_run``). File tools refuse licence/protection files
+(:func:`strap_mcp.licence.guard_path`).
 
 Run with ``strap-mcp`` (console script) or ``python -m strap_mcp``. The server
 speaks MCP over stdio (default for Claude Desktop / MCP clients).
@@ -96,9 +96,8 @@ server = MCPServer(
         "layered DXF plans into STRAP models, builds batch geometry/load files, "
         "STBatch run files and report templates, runs STBatch, reads model files, "
         "computes section properties and edits documented settings files. No GUI "
-        "automation. Not affiliated with ATIR. Before running any ATIR program, ask "
-        "the user whether they have a licence or trial and call "
-        "atir_confirm_licence; never inspect licence files or the registry. "
+        "automation. Not affiliated with ATIR. It never opens licence files or the "
+        "registry. "
         "Engineering results must be checked by a qualified engineer."
     ),
 )
@@ -187,21 +186,6 @@ def strap_health() -> dict:
     return {"version": __version__, **_cfg().status(),
             "solve_tools": ["strap_run (STBatch)", "strap_solve_hosted (experimental, keeps the "
                             "solver's parent window open)"]}
-
-
-@server.tool(description=(
-    "Record the user's licence declaration for this session: mode='licensed' or "
-    "'trial'. Call this ONLY after asking the user. The MCP never verifies "
-    "licences (no registry, no licence files); tools that launch ATIR programs "
-    "just require this declaration."
-))
-def atir_confirm_licence(mode: str) -> dict:
-    try:
-        stored = licence.declare(mode)
-    except ValueError as exc:
-        return {"ok": False, "error": str(exc)}
-    return {"ok": True, "licence_declared": stored,
-            "note": "self-declared by the user; not verified"}
 
 
 @server.tool(description=(
@@ -498,8 +482,8 @@ def strap_render_report(selection: str = "full", model_dir: str | None = None) -
     "returns status 'running' + job_id; continue with strap_job_status. One run at "
     "a time. Before a SOLVE it refuses (with the reason) when STRAP is open, when an "
     "interrupted solution backup MATRXnnn.DAT would make STRAP ask 'Resume solution' "
-    "(clear_solver_backup=true renames it), or when ZZMODEL.DIR is missing. Needs a "
-    "licence declaration; honours read_only/dry_run."
+    "(clear_solver_backup=true renames it), or when ZZMODEL.DIR is missing. Honours "
+    "read_only/dry_run."
 ))
 def strap_run(run_file_text: str, model_dir: str | None = None, wait_s: float = 45,
               clear_solver_backup: bool = False) -> dict:
@@ -538,10 +522,6 @@ def _prepare_run(run_file_text: str, model_dir: str | None,
         return {"ok": True, "dry_run": True, "run_file": str(run_path),
                 "note": "dry_run enabled; STBatch was NOT executed."}
 
-    needs = licence.require(cfg.licence)
-    if needs:
-        needs["run_file"] = str(run_path)
-        return needs
     plan = parse_run_file(run_file_text)
     home = Path(plan.model_dir) if plan.model_dir else directory
     problems, actions = solve_checks(plan.model, plan.solve, home, cfg.strap_dir,
@@ -623,12 +603,11 @@ def strap_apply_to_model(model_dir: str, model: int = 1, geometry_file: str | No
 @server.tool(description=(
     "EXPERIMENTAL. Solve an existing model by starting STRAP's solver directly, the "
     "way STBatch does (SOLVSCR.EXE MODELnnn HWND<window>), but with a hidden window of "
-    "this MCP as the parent that stays open for the whole solution. On a licensed "
+    "this MCP as the parent that stays open for the whole solution. On a real "
     "install the batch solve stopped after the matrix assembly once STBatch (the "
     "parent) had exited; this keeps the parent alive. Build the model first with "
     "strap_run (MODEL NEW + GEOM + LOADS, no SOLVE). Returns status as strap_run plus "
-    "host_messages (what the solver sent to the parent window). Background job; needs "
-    "a licence declaration."
+    "host_messages (what the solver sent to the parent window). Background job."
 ))
 def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: float = 45,
                        clear_solver_backup: bool = False) -> dict:
@@ -1174,26 +1153,25 @@ def autostrap_convert(path: str, roles_json: str, model: str = "plane",
     out["beamd_file"] = str(beamd_path)
     out["next_step"] = ("Review the report, then strap_render_run_file(model='NEW', "
                         "geom='geom_in.dat'" + (", loads='loads_in.dat'" if result.loads else "")
-                        + ", solve=True) and strap_run (needs a licence declaration).")
+                        + ", solve=True) and strap_run.")
     return out
 
 
 def _executor_gate(cfg: Config) -> dict | None:
-    """Common refusal for tools that launch STBatch (read_only, missing exe, licence)."""
+    """Common refusal for tools that launch STBatch (read_only, missing exe)."""
     if cfg.read_only:
         return {"ok": False, "error": "read_only mode is enabled; refusing to run STBatch."}
     if not cfg.stbatch_available:
         return {"ok": False, "error": "STBatch.exe not found. Set STRAP_HOME to the install folder."}
-    return licence.require(cfg.licence)
+    return None
 
 
 @server.tool(description=(
     "Export a STRAP model to STAAD (.std), StruCAD neutral (.snf) or SDNF (.sdn) "
     "headlessly through STBatch, using ATIR's own report templates with a fixed "
     "output name (ATIR's shipped export jobs open a file dialog). format: "
-    "staad|strucad|sdnf; model: model number or 'CURRENT'. Requires a licence "
-    "declaration (ask the user, then atir_confirm_licence). dry_run writes the run "
-    "file only."
+    "staad|strucad|sdnf; model: model number or 'CURRENT'. dry_run writes the "
+    "run file only."
 ))
 def strap_export(format: str, model: str = "CURRENT", output_name: str | None = None,
                  model_dir: str | None = None, wait_s: float = 45) -> dict:
@@ -1231,8 +1209,7 @@ def strap_export(format: str, model: str = "CURRENT", output_name: str | None = 
     "click). Records exit codes, created files, error files and the model number "
     "STBatch assigned, and checks that the reactions read back add up to the applied "
     "load; writes verification_report.json. ok = every solved step passed. "
-    "For contributors with a "
-    "licensed or trial STRAP: requires a licence declaration. Never uses the "
+    "For contributors with STRAP installed. Never uses the "
     "dialog-opening '*.ext' report form."
 ))
 def strap_verify_install(model_dir: str | None = None, timeout_s: int = 600,
