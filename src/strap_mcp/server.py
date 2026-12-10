@@ -734,6 +734,15 @@ def beamd_status() -> dict:
         "what_this_mcp_can_do": [
             "read/edit BeamD's design defaults in beamd.ini (atir_ini_read/atir_ini_set)",
             "read/edit bar-schedule settings in barsw.ini",
+            "prepare BEAMD input data from a drawing: autostrap_convert returns 'beamd' "
+            "(continuous beams where spans meet at < 30 deg, span lengths, sections, end "
+            "supports by the AutoSTRAP 2019 rules: beam/column -> pinned, wall long side "
+            "parallel -> fixed, wall short side parallel -> pinned) and writes "
+            "beamd_lines.json",
+        ],
+        "transfer_rules_from_manual": [
+            "for transfer to BEAMD all slab loads must be beam loads",
+            "BEAMD needs a solved STRAP model for reactions and design forces",
         ],
     }
 
@@ -1074,12 +1083,18 @@ def autostrap_read_drawing(path: str) -> dict:
     "AutoSTRAP's documented rules: parallel line pairs on beam/wall layers become "
     "members along the centre line (width = spacing), closed shapes on column layers "
     "become columns, texts like '20/70' on a beam set its depth. roles_json maps "
-    "layer -> beam|wall|column|contour|ignore. model='plane' (one level, supports at "
-    "columns and along walls) or 'space' (levels_json elevations in m above base; "
-    "columns/walls between levels, fixed base). units overrides the drawing units "
-    "(mm|cm|m|in|ft); drawing_scale=N for sheets drawn at 1:N. Optional uniform "
-    "dead/live loads (kN/m) on all beams. Writes geom_in.dat (+ loads_in.dat) to "
-    "model_dir and returns a report; run with strap_render_run_file + strap_run."
+    "layer -> beam|wall|column|contour|ignore. model='plane' (one level, written as "
+    "STRAP MODEL GRID; supports at columns and where beams/slab meet walls; default "
+    "pinned) or 'space' (levels_json elevations in m above base; columns/walls between "
+    "levels, fixed base). units overrides the drawing units (mm|cm|m|in|ft); "
+    "drawing_scale=N for sheets drawn at 1:N. slab_thickness (m) meshes every 'space' "
+    "(area enclosed by beams, walls, contours; openings = areas enclosed by contour "
+    "lines inside a slab) with slab_element_size elements; slab_dead/slab_live are "
+    "element loads (kN/m2). dead_load/live_load: uniform kN/m on all beams. The "
+    "report includes 'beamd': continuous beams, spans and end supports by the "
+    "AutoSTRAP->BEAMD rules. Writes geom_in.dat (+ loads_in.dat, beamd_lines.json) "
+    "to model_dir; run with strap_render_run_file + strap_run, or apply to an existing "
+    "model with strap_apply_to_model."
 ))
 def autostrap_convert(path: str, roles_json: str, model: str = "plane",
                       levels_json: str = "[3.0]", base: float = 0.0,
@@ -1087,9 +1102,12 @@ def autostrap_convert(path: str, roles_json: str, model: str = "plane",
                       beam_min_width: float = 0.10, beam_max_width: float = 1.50,
                       wall_min_width: float = 0.10, wall_max_width: float = 0.60,
                       beam_depth: float = 0.50, text_units: str = "cm",
-                      support: str = "fixed", wall_node_spacing: float = 1.0,
+                      support: str | None = None, wall_node_spacing: float = 1.0,
                       wall_element_size: float = 1.0, material: str = "CONC",
                       dead_load: float | None = None, live_load: float | None = None,
+                      slab_thickness: float | None = None, slab_element_size: float = 1.0,
+                      slab_min_size: float = 0.10, slab_mesh_angle: float = 0.0,
+                      slab_dead: float | None = None, slab_live: float | None = None,
                       model_dir: str | None = None, preview_lines: int = 40) -> dict:
     try:
         opts = ConvertOptions(
@@ -1099,7 +1117,9 @@ def autostrap_convert(path: str, roles_json: str, model: str = "plane",
             wall_width=(wall_min_width, wall_max_width), beam_depth=beam_depth,
             text_units=text_units, support=support, wall_node_spacing=wall_node_spacing,
             wall_element_size=wall_element_size, material=material,
-            dead_load=dead_load, live_load=live_load)
+            dead_load=dead_load, live_load=live_load, slab_thickness=slab_thickness,
+            slab_element_size=slab_element_size, slab_min_size=slab_min_size,
+            slab_mesh_angle=slab_mesh_angle, slab_dead=slab_dead, slab_live=slab_live)
         dwg = read_drawing(licence.guard_path(path))
         result = convert_drawing(dwg, opts)
     except (OSError, RuntimeError, ValueError, TypeError, licence.ProtectedFileError) as exc:
@@ -1118,6 +1138,9 @@ def autostrap_convert(path: str, roles_json: str, model: str = "plane",
         loads_path = directory / "loads_in.dat"
         loads_path.write_text(result.loads, encoding="ascii", newline="\r\n")
         out["loads_file"] = str(loads_path)
+    beamd_path = directory / "beamd_lines.json"
+    beamd_path.write_text(json.dumps(result.report["beamd"], indent=1), encoding="utf-8")
+    out["beamd_file"] = str(beamd_path)
     out["next_step"] = ("Review the report, then strap_render_run_file(model='NEW', "
                         "geom='geom_in.dat'" + (", loads='loads_in.dat'" if result.loads else "")
                         + ", solve=True) and strap_run (needs a licence declaration).")

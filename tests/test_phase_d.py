@@ -260,7 +260,9 @@ def test_frame_plane_model(frame):
     assert g.header_counts() == {"UNITS": 1, "MATERIAL": 1, "JOINT COORDINATES": 1,
                                  "PROPERTIES TABLE": 1,
                                  "PROPERTY NUMBER": 1, "MEMBER INCIDENCES": 1, "RESTRAINTS": 1}
-    assert all(ln.endswith("ANGLE 90") for ln in g.lines_for("MEMBER INCIDENCES"))
+    # plane = STRAP GRID: no BETA, H2 = width, H3 = depth (as STRAP writes GRID beams)
+    assert g.model_type == "GRID"
+    assert not any("ANGLE" in ln for ln in g.lines_for("MEMBER INCIDENCES"))
     assert "" not in m.geometry.splitlines()            # batch files allow no blank lines
 
 
@@ -272,7 +274,7 @@ def test_frame_space_model_and_loads(frame):
     props = parse_geoin(m.geometry).lines_for("PROPERTIES TABLE")
     assert "COMP  CIRC  H2  0.5  MAT  1" in " ".join(props).replace("1  ", "", 0) or \
         any("CIRC" in p for p in props)
-    assert m.loads and m.loads.count("UNIF  GLOB  FX3  -10") == 1 and "-5" in m.loads
+    assert m.loads and m.loads.count("DIST  GLOB  FX3  -10") == 1 and "-5" in m.loads
     # columns run from lower to upper node
     lines = m.geometry.splitlines()
     coords = {int(l.split()[0]): tuple(map(float, l.split()[1:4]))
@@ -342,7 +344,9 @@ def test_user_apartment_walls():
     assert any("implausible" in w for w in analyse(d, Options(roles={"A-WALL": "wall"})).warnings)
     plan = analyse(d, Options(roles={"A-WALL": "wall"}, units="m"))
     assert len(plan.members) == 7 and sorted({round(m.width, 3) for m in plan.members}) == [0.2, 0.25]
-    m = convert(d, Options(roles={"A-WALL": "wall"}, units="m", wall_node_spacing=100))
-    assert (m.report["nodes"], m.report["supports"]) == (10, 10)
+    m = convert(d, Options(roles={"A-WALL": "wall"}, units="m"))
+    # plane: walls are supports only where beams/slab meet them (no isolated support nodes)
+    assert m.report["nodes"] == 0 and any("walls become supports" in w
+                                          for w in m.report["warnings"])
     m = convert(d, Options(roles={"A-WALL": "wall"}, units="m", model="space", levels=[3.0]))
     assert m.report["wall_elements"] == 204
