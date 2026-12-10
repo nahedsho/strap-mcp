@@ -172,7 +172,7 @@ model unstable and SOLVE gives no results. To copy or rebuild an existing model
 use `strap_geoin_to_geometry`, which replays its whole `GEOINnnn.DAT` (units and
 model type included) instead of re-typing lines.
 
-## Tools (31)
+## Tools (32)
 
 **Session & licence** — `strap_health`, `atir_confirm_licence`
 
@@ -195,6 +195,10 @@ model type included) instead of re-typing lines.
   units and model type; lines paged with `next_offset`)
 - `strap_geoin_to_geometry` — replay a GEOIN log as a batch geometry file that
   rebuilds the model
+- `strap_apply_to_model` — fix an existing model without STBatch: writes the
+  geometry to its `GEOINnnn.DAT` (first line `REPLACE`; STRAP rebuilds the
+  geometry when Geometry is opened, manual 12.1.8) and the loads to an ASCII
+  `STATnnn.DAT` (manual 12.1.6.2); keeps the originals and moves stale results aside
 - `strap_export` — STAAD `.std`, StruCAD `.snf`, SDNF `.sdn` export (licence
   declaration)
 - `strap_verify_install` — automated live checks for contributors (licence
