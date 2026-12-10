@@ -38,7 +38,7 @@ class BeamLoad(Lenient):
     members: list[int | str] = []   # ints and/or range strings like "11 TO 15"
     # Point / partial loads (strcm.chm "Beam loads - concentrated / linear"):
     # values a1..an then XP|FR then d1..dn. d1 = distance from JA to the first
-    # point, d2.. = lengths between points (max 5 points). Accepted live:
+    # point, d2.. = lengths between points (max 5 points). Live check pending:
     # "P GLOB FX3 -2.0 XP 1.5 B 1", "DIST GLOB FX3 -1.0 -2.0 XP 1.0 2.0 B 2".
     values: list[float] = []
     positions: list[float] = []
@@ -82,7 +82,7 @@ class GlobalLoad(Lenient):
     ``DIST  load  COORD  x1 y1  P  x2 y2  P  x3 y3  BEAM|ELEM|JOINT`` where
     (x1,y1) is a corner, (x2,y2) the end of the base line, (x3,y3) the end of
     the height line. ``apply='BEAM'`` makes STRAP itself distribute the load to
-    the surrounding beams. Accepted live under ``GLOB X3``."""
+    the surrounding beams (under ``GLOB X3``). Live check pending."""
 
     ALIASES = {"magnitude": ("value", "load"), "corners": ("points", "coords"),
                "apply": ("as", "to")}
