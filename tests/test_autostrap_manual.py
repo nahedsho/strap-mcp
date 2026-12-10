@@ -65,7 +65,7 @@ def quads(geometry: str):
         p = ln.split()
         if p[0].isdigit():
             xy[int(p[0])] = (float(p[1]), float(p[2]))
-    inc = g.lines_for("MEMBER INCIDENCES")
+    inc = [ln for ln in g.lines_for("MEMBER INCIDENCES") if ln != "BEAM"]
     k = inc.index("QUAD") if "QUAD" in inc else len(inc)
     beams = [list(map(int, ln.split()[:3])) for ln in inc[:k]]
     qs = [list(map(int, ln.split()[:5])) for ln in inc[k + 1:]]
@@ -223,3 +223,91 @@ def test_server_writes_beamd_file(tmp_path_factory=None):
         assert bad["ok"] is False and "slab_thickness" in bad["error"]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+# --- lines accepted live by STRAP in the syntax probe (licensed install) ------------
+def test_builders_write_the_probe_lines():
+    from strap_mcp.geometry import Element, GeometryFile, Member
+    from strap_mcp.loads import BeamLoad, GlobalLoad, JointLoad, LoadsFile
+    g = GeometryFile().add_members([Member(no=1, ja=1, jb=2)],
+                                   [Element(no=6, nodes=[1, 2, 4, 5]),
+                                    Element(no=7, nodes=[2, 3, 5])])
+    assert g.render().splitlines()[1:] == ["/ MEMBER INCIDENCES", "BEAM", "1  1  2", "QUAD",
+                                           "6  1  2  4  5", "TRIANGLE", "7  2  3  5"]
+    lf = LoadsFile()
+    c = lf.add_case("PROBE")
+    lf.beam_loads(c, [BeamLoad(kind="P", global_axis=True, values=[-2.0], positions=[1.5],
+                               members=[1]),
+                      BeamLoad(kind="DIST", global_axis=True, values=[-1.0, -2.0],
+                               positions=[1.0, 2.0], members=[2])])
+    lf.joint_loads(c, [JointLoad(direction="FX3", magnitude=-3.0, nodes=[5])])
+    lf.global_loads(c, [GlobalLoad(magnitude=-0.3, corners=[[0, 0], [8, 0], [0, 4]])])
+    norm = lambda ln: " ".join(ln.split())
+    got = [norm(ln) for ln in lf.render().splitlines()]
+    for probe in ("P GLOB FX3 -2 XP 1.5 B 1", "DIST GLOB FX3 -1 -2 XP 1 2 B 2",
+                  "FX3 -3 N 5", "GLOB X3", "DIST -0.3 COORD 0 0 P 8 0 P 0 4 BEAM"):
+        assert probe in got
+    with pytest.raises(ValueError):
+        GeometryFile().add_members([], [Element(no=1, nodes=[1, 2])])
+
+
+def test_slab_loads_to_beams_by_strap_global_loads():
+    m = convert(bay_frame(), Options(roles=ROLES, slab_dead=5, slab_live=2,
+                                     slab_load_to="beams"))
+    assert m.report["slab_elements"] == 0 and m.report["slab_area_loads"] == 2
+    lines = m.loads.splitlines()
+    assert lines.count("GLOB  X3") == 2
+    areas = [ln.split() for ln in lines if ln.startswith("DIST  -5  COORD")]
+    total = 0.0
+    for a in areas:
+        x1, y1, x2, y2, x3, y3 = map(float, (a[3], a[4], a[6], a[7], a[9], a[10]))
+        total += abs((x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1))
+        assert a[-1] == "BEAM"
+    assert total == pytest.approx(60.0)
+    # the opening is not loaded: cantilever drawing from above
+    d = Drawing(source="t", backend="t", insunits=6)
+    for y in (0, 5):
+        beam(d, (0, y), (6, y))
+    for x in (0, 6):
+        beam(d, (x, 0), (x, 5))
+    rect(d, 2, 2, 3, 3)
+    m = convert(d, Options(roles=ROLES, slab_dead=1, slab_load_to="beams"))
+    areas = [ln.split() for ln in m.loads.splitlines() if ln.startswith("DIST  -1  COORD")]
+    total = sum(abs((float(a[6]) - float(a[3])) * (float(a[10]) - float(a[4]))) for a in areas)
+    assert total == pytest.approx(29.0)
+
+
+def test_point_loads_on_beam_and_node():
+    m = convert(bay_frame(), Options(roles=ROLES, point_loads=[
+        {"x": 2.5, "y": 0, "dead": 20, "live": 5},       # mid-span of a beam
+        {"x": 6, "y": 5, "dead": 10},                    # at a node
+        {"x": 3, "y": 2.5, "dead": 1}]))                 # in the air: no slab
+    r = m.report
+    assert r["point_loads"] == {"on_beams": 2, "at_nodes": 1, "not_applied": 1}
+    norm = [" ".join(ln.split()) for ln in m.loads.splitlines()]
+    assert any(ln.startswith("P GLOB FX3 -20 XP 2.5 B ") for ln in norm)
+    assert any(ln.startswith("FX3 -10 N ") for ln in norm)
+    # with a slab mesh the point gets its own node -> joint load
+    m = convert(bay_frame(), Options(roles=ROLES, slab_thickness=0.2,
+                                     point_loads=[{"x": 3.3, "y": 2.2, "dead": 1}]))
+    assert m.report["point_loads"]["at_nodes"] == 1
+
+
+def test_flanged_beams_from_three_and_four_lines():
+    d = Drawing(source="t", backend="t", insunits=6)
+    beam(d, (0, 0), (6, 0), w=0.2)
+    d.add_segment("B", (0, 0.1 + 0.5), (6, 0.1 + 0.5))        # one flange line -> L
+    beam(d, (0, 5), (6, 5), w=0.2)
+    d.add_segment("B", (0, 5.4), (6, 5.4))                    # two flange lines -> T
+    d.add_segment("B", (0, 4.6), (6, 4.6))
+    for x, y in ((0, 0), (6, 0), (0, 5), (6, 5)):
+        box(d, x, y, 0.2)
+    m = convert(d, Options(roles=ROLES, flanged_beams=True, flange_thickness=0.12,
+                           beam_depth=0.6))
+    props = [" ".join(ln.split()[1:]) for ln in m.geometry.splitlines() if "COMP" in ln]
+    assert sorted(props) == ["COMP L H2 0.7 H3 0.6 T1 0.2 T2 0.12 MAT 1",   # 0.2 web + 0.5
+                             "COMP T H2 0.8 H3 0.6 T1 0.2 T2 0.12 MAT 1"]   # 0.3 + 0.2 + 0.3
+    assert m.report["detected"]["beams"] == 2          # flange lines are not extra beams
+    assert sorted(f["shape"] for f in m.report["flanged_beams"]) == ["L", "T"]
+    plain = convert(d, Options(roles=ROLES, beam_depth=0.6))
+    assert "COMP  T" not in plain.geometry and not plain.report["flanged_beams"]

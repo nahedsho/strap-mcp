@@ -36,6 +36,13 @@ class BeamLoad(Lenient):
     magnitude: float | None = None  # None -> omit (e.g. SELF weight)
     global_axis: bool = False     # emit GLOB/GLOBAL
     members: list[int | str] = []   # ints and/or range strings like "11 TO 15"
+    # Point / partial loads (strcm.chm "Beam loads - concentrated / linear"):
+    # values a1..an then XP|FR then d1..dn. d1 = distance from JA to the first
+    # point, d2.. = lengths between points (max 5 points). Accepted live:
+    # "P GLOB FX3 -2.0 XP 1.5 B 1", "DIST GLOB FX3 -1.0 -2.0 XP 1.0 2.0 B 2".
+    values: list[float] = []
+    positions: list[float] = []
+    position_mode: str = "XP"     # XP absolute lengths, FR fractions of the beam
 
 
 class JointLoad(Lenient):
@@ -70,6 +77,22 @@ class Pressure(Lenient):
     global_axis: bool = False
 
 
+class GlobalLoad(Lenient):
+    """A global area load (strcm.chm "Parallelogram area global load"):
+    ``DIST  load  COORD  x1 y1  P  x2 y2  P  x3 y3  BEAM|ELEM|JOINT`` where
+    (x1,y1) is a corner, (x2,y2) the end of the base line, (x3,y3) the end of
+    the height line. ``apply='BEAM'`` makes STRAP itself distribute the load to
+    the surrounding beams. Accepted live under ``GLOB X3``."""
+
+    ALIASES = {"magnitude": ("value", "load"), "corners": ("points", "coords"),
+               "apply": ("as", "to")}
+
+    magnitude: float = 0.0
+    corners: list[list[float]] = []      # [[x1,y1],[x2,y2],[x3,y3]]
+    apply: str = "BEAM"                  # BEAM | ELEM | JOINT
+    elements: list[int | str] = []       # optional LIST of members it may act on
+
+
 class Combination(Lenient):
     """A load combination: pairs of (load-case number, factor)."""
 
@@ -82,7 +105,15 @@ def beam_load_line(load: BeamLoad) -> str:
     if load.global_axis:
         parts.append("GLOB")
     parts.append(load.direction)
-    if load.magnitude is not None:
+    if load.values:
+        if len(load.values) != len(load.positions) or len(load.values) > 5:
+            raise ValueError("point/partial beam load: give the same number of values and "
+                             "positions (at most 5)")
+        if load.position_mode.upper() not in ("XP", "FR"):
+            raise ValueError("position_mode must be XP (lengths) or FR (fractions)")
+        parts += [_n(v) for v in load.values] + [load.position_mode.upper()]
+        parts += [_n(d) for d in load.positions]
+    elif load.magnitude is not None:
         parts.append(_n(load.magnitude))
     parts.append("B")
     parts.extend(str(m) for m in load.members)
@@ -107,6 +138,20 @@ def pressure_line(p: Pressure) -> str:
     parts.append("EL")
     parts.extend(str(e) for e in p.elements)
     return "  ".join(parts)
+
+
+def global_load_line(g: GlobalLoad) -> str:
+    if len(g.corners) != 3 or any(len(c) != 2 for c in g.corners):
+        raise ValueError("global area load: corners = [[x1,y1],[x2,y2],[x3,y3]] (corner, end "
+                         "of base line, end of height line)")
+    if g.apply.upper() not in ("BEAM", "ELEM", "JOINT"):
+        raise ValueError("global area load: apply must be BEAM, ELEM or JOINT")
+    (x1, y1), (x2, y2), (x3, y3) = g.corners
+    s = (f"DIST  {_n(g.magnitude)}  COORD  {_n(x1)}  {_n(y1)}  P  {_n(x2)}  {_n(y2)}"
+         f"  P  {_n(x3)}  {_n(y3)}  {g.apply.upper()}")
+    if g.elements:
+        s += "  " + "  ".join(str(e) for e in g.elements)
+    return s
 
 
 def combination_line(c: Combination) -> str:
@@ -144,6 +189,13 @@ class LoadsFile:
 
     def pressures(self, case: list[str], ps: list[Pressure]) -> None:
         self.add(case, PRESSURE, [pressure_line(p) for p in ps])
+
+    def global_loads(self, case: list[str], loads: list[GlobalLoad],
+                     axis: str = "X3", level: float | None = None) -> None:
+        """``/ GLOBAL LOADS`` + ``GLOB X3 (LEVEL h)`` + area loads."""
+        if loads:
+            head = f"GLOB  {axis.upper()}" + (f"  LEVEL  {_n(level)}" if level is not None else "")
+            self.add(case, GLOBAL_LOADS, [head] + [global_load_line(g) for g in loads])
 
     def combination(self, case: list[str], comb: Combination) -> None:
         self.add(case, LOAD_COMBINATIONS, [combination_line(comb)])
