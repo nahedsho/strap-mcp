@@ -57,3 +57,23 @@ def test_missing_model_list(home):
     (home / "ZZMODEL.DIR").unlink()
     problems, _ = solve_checks("1", True, home, None)
     assert "Recreate models list" in problems[0]
+
+
+def test_helper_left_running_by_stbatch_is_not_strap_open(monkeypatch):
+    """Seen live: STBatch starts autolog.exe and leaves it running; that must not
+    block the next solve."""
+    import psutil
+
+    folder = Path(r"C:\STRAPX")
+
+    class P:
+        def __init__(self, pid, name):
+            self.info = {"pid": pid, "name": name, "exe": str(folder / name)}
+
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs: [P(11, "autolog.exe")])
+    monkeypatch.setattr(Path, "resolve", lambda self: self)
+    assert running_strap_programs(folder) == []
+    assert [r["name"] for r in running_strap_programs(folder, include_helpers=True)] == ["autolog.exe"]
+    monkeypatch.setattr(psutil, "process_iter",
+                        lambda attrs: [P(11, "autolog.exe"), P(12, "STRAP.exe")])
+    assert [r["name"] for r in running_strap_programs(folder)] == ["STRAP.exe"]

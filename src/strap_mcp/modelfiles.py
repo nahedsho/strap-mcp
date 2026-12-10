@@ -22,14 +22,20 @@ RESULT_PREFIXES = ("RESLT", "ELRES", "DFRES", "FORCE", "CONC", "POSTP", "MATRX")
 
 
 def apply_to_model(folder: Path, model: int, geometry_text: str | None = None,
-                   loads_text: str | None = None) -> dict:
+                   loads_text: str | None = None, strap_running: bool | None = None) -> dict:
+    """``strap_running=False`` (no STRAP program running) marks a LOCKnnn.DAT as
+    stale: STBatch leaves one in the folder after every build (seen live)."""
     nnn = f"{model:03d}"
     problems: list[str] = []
+    notes: list[str] = []
     if not (folder / "ZZMODEL.DIR").is_file():
         problems.append(f"{folder} is not a STRAP model folder (no ZZMODEL.DIR)")
     if not (folder / f"GEOM{nnn}.DAT").is_file():
         problems.append(f"model {model} not found (no GEOM{nnn}.DAT)")
-    if (folder / f"LOCK{nnn}.DAT").exists():
+    if (folder / f"LOCK{nnn}.DAT").exists() and strap_running is False:
+        notes.append(f"LOCK{nnn}.DAT is stale (no STRAP program is running; STBatch leaves "
+                     "one after a build) - ignored")
+    elif (folder / f"LOCK{nnn}.DAT").exists():
         problems.append(f"LOCK{nnn}.DAT exists: model {model} is open in STRAP (or STRAP did "
                         "not close cleanly). Close it in STRAP first.")
     if geometry_text is not None:
@@ -79,5 +85,8 @@ def apply_to_model(folder: Path, model: int, geometry_text: str | None = None,
     if loads_text is not None:
         steps.append(f"enter Loads once: STRAP reads the ASCII STAT{nnn}.DAT")
     steps.append("check the model, then Solve")
-    return {"ok": True, "written": written, "originals_kept": kept,
-            "results_moved_aside": moved, "next_steps_in_strap": steps}
+    out = {"ok": True, "written": written, "originals_kept": kept,
+           "results_moved_aside": moved, "next_steps_in_strap": steps}
+    if notes:
+        out["notes"] = notes
+    return out

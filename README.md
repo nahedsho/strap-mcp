@@ -157,10 +157,18 @@ model unstable and SOLVE gives no results. To copy or rebuild an existing model
 use `strap_geoin_to_geometry`, which replays its whole `GEOINnnn.DAT` (units and
 model type included) instead of re-typing lines.
 
-### Command lines accepted by a licensed STRAP (syntax probe)
+### Verified on STRAP (built with STBatch, solved in the GUI, reactions checked)
 
-Built through STBatch (`MODEL NEW` + `GEOM`, then `LOADS`) with no errors, and
-read back from STRAP's own `GEOINnnn.DAT`:
+Five test models were built through this MCP, solved in STRAP, and their
+reactions read back with a report. Every load total matched:
+
+| Test | What it covers | Sum of reactions (expected = STRAP) |
+|---|---|---|
+| syntax | T and L beams, `TRIANGLE`, `OFFS`, point load, partial load, joint load, element pressure, area load to beams | 14.05 / 12.0 / 9.6 t (14.05 = the offset lengthens beam 5 by 0.1 m, as the manual says) |
+| grid + slab | converter: GRID, slab elements, opening, point load | 393 / 187 kN |
+| grid + beams | converter: slab loads sent to beams, L beam | 393 / 187 kN |
+| space | converter: 2 levels, columns, wall elements, slabs, fixed base | 756 / 370 kN |
+| replay | `strap_geoin_to_geometry` rebuilding a model from its GEOIN | 393 / 187 kN |
 
 | Line | Meaning |
 |---|---|
@@ -171,12 +179,19 @@ read back from STRAP's own `GEOINnnn.DAT`:
 | `OFFS 1 GLO BX2 0.1` + `OFFS 1 5` | rigid offset group and its beams |
 | `BEAM` / `QUAD` / `TRIANGLE` headers | element types under `/ MEMBER INCIDENCES` |
 | `P GLOB FX3 -2.0 XP 1.5 B 1` | point load on a beam, 1.5 m from JA |
-| `DIST GLOB FX3 -1.0 -2.0 XP 1.0 2.0 B 2` | partial linear load (values, then distances) |
+| `DIST GLOB FX3 -1.0 -2.0 XP 1.0 2.0 B 2` | partial linear load: values, then distance from JA to the first point and the length to the next |
 | `FX3 -3.0 N 5` | joint load |
 | `GLOB X3` + `DIST -0.3 COORD 0 0 P 8 0 P 0 4 BEAM` | area load that STRAP distributes to the beams |
 
-Reaction sums from a GUI solve (expected 14.0 / 12.0 / 9.6 t) still have to
-confirm how the partial load and the area load are read.
+Seen in the same run:
+- `/ LOAD COMBINATIONS` in an ASCII loads file creates the load case but STRAP
+  applies **zero** load. Define combinations in STRAP Results instead
+  (manual 12.1.6.3); `strap_render_loads` warns about this.
+- The batch solve (STBatch `SOLVE`) and `strap_solve_hosted` both stop before the
+  solution finishes: build with the MCP, **solve in the STRAP GUI**, then read
+  results with a `REPORT` run.
+- STBatch leaves `autolog.exe` running and a `LOCKnnn.DAT` in the model folder;
+  neither means STRAP is open, and the MCP no longer treats them that way.
 
 ## Tools (31)
 

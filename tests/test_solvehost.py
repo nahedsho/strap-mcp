@@ -91,3 +91,11 @@ def test_refused_without_built_model(model_folder):
     (folder / "FORCE001.DAT").unlink()
     r = solve_hosted(1, folder, solver)
     assert r.status == "refused" and "FORCE001.DAT not found" in r.problems[0]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows atoms")
+def test_registered_message_names_are_recorded():
+    import ctypes
+    from strap_mcp.solvehost import registered_message_name
+    msg = ctypes.windll.user32.RegisterWindowMessageW("strap-mcp unit test")
+    assert registered_message_name(msg) == "strap-mcp unit test"
