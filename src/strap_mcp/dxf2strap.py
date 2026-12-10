@@ -1138,8 +1138,13 @@ def build_model(plan: Plan, opts: Options) -> Model:
         if not (on_beams or on_slab or to_beams or point_beam[key] or point_joint[key]):
             continue
         case = lf.add_case(title)
-        if point_beam[key]:
-            lf.beam_loads(case, point_beam[key])
+        beam_case = list(point_beam[key])
+        if on_beams:      # "DIST GLOB FX3 w B ..." is the form accepted live
+            beam_case += [BeamLoad(kind="DIST", direction="FX3", magnitude=-abs(wb),
+                                   global_axis=True, members=chunk)
+                          for chunk in _chunks(_ranges(beam_ids))]
+        if beam_case:
+            lf.beam_loads(case, beam_case)
         if point_joint[key]:
             lf.joint_loads(case, point_joint[key])
         if to_beams:      # STRAP distributes the slab load to the surrounding beams
@@ -1147,10 +1152,6 @@ def build_model(plan: Plan, opts: Options) -> Model:
                                               corners=[[round(v, 6) for v in c] for c in a])
                                    for a in areas],
                             level=None if plane else levels[-1])
-        if on_beams:      # "DIST GLOB FX3 w B ..." is the form accepted live
-            lf.beam_loads(case, [BeamLoad(kind="DIST", direction="FX3", magnitude=-abs(wb),
-                                          global_axis=True, members=chunk)
-                                 for chunk in _chunks(_ranges(beam_ids))])
         if on_slab:       # STRAP's own "FX3P GL w EL ..."
             lf.pressures(case, [Pressure(direction="FX3P", global_axis=True,
                                          magnitude=-abs(ws), elements=chunk)
