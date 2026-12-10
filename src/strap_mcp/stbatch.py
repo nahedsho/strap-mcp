@@ -219,7 +219,12 @@ def with_model_dir(text: str, folder: Path) -> str:
     return "\n".join(out) + "\n"
 
 
-def running_strap_programs(strap_dir: Path | None) -> list[dict]:
+#: Helper programs that STBatch starts and leaves running (seen live: autolog.exe);
+#: they hold no model and do not make the solver wait.
+HELPER_PROGRAMS = frozenset({"autolog.exe"})
+
+
+def running_strap_programs(strap_dir: Path | None, include_helpers: bool = False) -> list[dict]:
     """Processes whose program file is in the STRAP install folder (read-only)."""
     if strap_dir is None:
         return []
@@ -232,7 +237,9 @@ def running_strap_programs(strap_dir: Path | None) -> list[dict]:
     for p in psutil.process_iter(["pid", "name", "exe"]):
         exe = p.info.get("exe")
         if exe and os.path.normcase(os.path.dirname(exe)) == home:
-            found.append({"pid": p.info["pid"], "name": p.info.get("name")})
+            name = p.info.get("name") or ""
+            if include_helpers or name.lower() not in HELPER_PROGRAMS:
+                found.append({"pid": p.info["pid"], "name": name})
     return found
 
 

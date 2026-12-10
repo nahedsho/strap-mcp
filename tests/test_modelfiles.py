@@ -46,3 +46,11 @@ def test_refuses_open_model_and_bad_files(model):
     assert len(r["problems"]) == 2
     r = apply_to_model(model, 1, "REPLACE\n\n1 0 0\n", None)
     assert "blank lines" in r["problems"][0]
+
+
+def test_stale_lock_left_by_stbatch_is_ignored_when_strap_is_closed(model):
+    (model / "LOCK001.DAT").write_bytes(b"")
+    r = apply_to_model(model, 1, GEOM, LOADS, strap_running=False)
+    assert r["ok"] and "stale" in r["notes"][0]
+    r = apply_to_model(model, 1, GEOM, LOADS, strap_running=True)
+    assert r["status"] == "refused"

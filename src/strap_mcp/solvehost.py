@@ -44,6 +44,18 @@ def find_solver(strap_dir: Path) -> Path | None:
     return None
 
 
+def registered_message_name(msg: int) -> str | None:
+    """Name of a registered window message (0xC000-0xFFFF). Registered messages
+    share the atom table with clipboard formats, so GetClipboardFormatNameW
+    returns the string the sender registered."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    buf = ctypes.create_unicode_buffer(256)
+    n = ctypes.windll.user32.GetClipboardFormatNameW(msg, buf, 256)
+    return buf.value if n else None
+
+
 class HostWindow:
     """A hidden top-level window with its own message loop (own thread)."""
 
@@ -88,6 +100,8 @@ class HostWindow:
             if msg >= 0x0400 or msg == WM_COPYDATA:          # WM_USER+ and WM_COPYDATA only
                 entry = {"t_s": round(time.monotonic() - self._t0, 2), "msg": hex(msg),
                          "wparam": int(wparam or 0), "lparam": int(lparam or 0)}
+                if 0xC000 <= msg <= 0xFFFF:                   # RegisterWindowMessage range
+                    entry["name"] = registered_message_name(msg)
                 if msg == WM_COPYDATA and lparam:
                     cds = COPYDATASTRUCT.from_address(lparam)
                     data = ctypes.string_at(cds.lpData, min(cds.cbData, 2000)) if cds.lpData else b""

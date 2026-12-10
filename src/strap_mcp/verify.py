@@ -145,8 +145,9 @@ def run_verification(exe: Path, workdir: Path, timeout: int = 600,
         solved("b6", RunFile(model=str(model_no), geom="add.geom", loads="", solve=True,
                              reports=[ReportSpec("frame2d.report", "out_b6.csv")]))
     else:
-        report["steps"].append({"step": "b6", "skipped": "B1 did not create a model "
-                                "(no new GEOMnnn.DAT) or is still waiting"})
+        report["steps"].append({"step": "b6", "skipped": (
+            "B1's solve stalled, so the edit test was not run" if stalled
+            else "B1 did not create a model (no new GEOMnnn.DAT)")})
     if not stalled:
         b7 = solved("b7", RunFile(model="NEW", title="MCP verify B7 grid", geom="grid.geom",
                                   loads="grid.loads", solve=True,

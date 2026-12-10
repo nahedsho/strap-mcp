@@ -71,6 +71,7 @@ from .stbatch import (
     ReportSpec,
     RunFile,
     parse_run_file,
+    running_strap_programs,
     run_solve_then_reports,
     solve_checks,
     stop_live,
@@ -412,7 +413,14 @@ def strap_render_loads(cases_json: JsonList = None, model_dir: str | None = None
 
     text = loads.render()
     path = _workspace(directory) / "loads_in.dat"
-    return {"text": text, "path": str(path), "written": _write_generated(path, text)}
+    out = {"text": text, "path": str(path), "written": _write_generated(path, text)}
+    if any(item.get("combinations") for item in raw if isinstance(item, dict)):
+        out["warnings"] = [
+            "Seen live: STRAP creates the load case but applies ZERO load when "
+            "'/ LOAD COMBINATIONS' comes from an ASCII loads file. Define combinations in "
+            "STRAP Results instead (manual 12.1.6.3): paste 'TITLE <name>' and "
+            "'<case> <factor> <case> <factor> ...' lines in 'Define/revise combinations'."]
+    return out
 
 
 @server.tool(description=(
@@ -597,7 +605,8 @@ def strap_apply_to_model(model_dir: str, model: int = 1, geometry_file: str | No
         return {"ok": True, "dry_run": True, "note": "dry_run enabled; the model was NOT changed.",
                 "would_write": [n for n, t in ((f"GEOIN{model:03d}.DAT", geometry_text),
                                                (f"STAT{model:03d}.DAT", loads_text)) if t]}
-    return apply_to_model(folder, model, geometry_text, loads_text)
+    running = bool(running_strap_programs(cfg.strap_dir)) if cfg.strap_dir else None
+    return apply_to_model(folder, model, geometry_text, loads_text, strap_running=running)
 
 
 @server.tool(description=(
