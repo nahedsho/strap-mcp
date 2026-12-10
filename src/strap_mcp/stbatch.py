@@ -219,6 +219,64 @@ def with_model_dir(text: str, folder: Path) -> str:
     return "\n".join(out) + "\n"
 
 
+def running_strap_programs(strap_dir: Path | None) -> list[dict]:
+    """Processes whose program file is in the STRAP install folder (read-only)."""
+    if strap_dir is None:
+        return []
+    try:
+        import psutil
+    except ImportError:
+        return []
+    home = os.path.normcase(str(Path(strap_dir).resolve()))
+    found = []
+    for p in psutil.process_iter(["pid", "name", "exe"]):
+        exe = p.info.get("exe")
+        if exe and os.path.normcase(os.path.dirname(exe)) == home:
+            found.append({"pid": p.info["pid"], "name": p.info.get("name")})
+    return found
+
+
+def solve_checks(model: str, solve: bool, home: Path, strap_dir: Path | None,
+                 clear_solver_backup: bool = False) -> tuple[list[str], list[str]]:
+    """Conditions that make a batch solve wait for the user (STRAP 2023 manual).
+    Returns (problems, actions taken)."""
+    problems: list[str] = []
+    actions: list[str] = []
+    if not solve:
+        return problems, actions
+    running = running_strap_programs(strap_dir)
+    if running:
+        names = sorted({r["name"] for r in running})
+        problems.append(f"STRAP programs are already running ({', '.join(names)}). Close STRAP "
+                        "before a batch solve: with 'Multiple user support' off only one copy "
+                        "of the program may run per user (manual 2.5.3.3), and the batch "
+                        "solver then waits.")
+    if model.isdigit():
+        n = int(model)
+        if not (home / "ZZMODEL.DIR").is_file():
+            problems.append(f"ZZMODEL.DIR (the model list) is missing in {home}: models copied "
+                            "by hand are not in the list. In STRAP use File > Add a file to "
+                            "list, or Utilities > Recreate models list (manual 2.3.11).")
+        backup = home / f"MATRX{n:03d}.DAT"
+        results = home / f"RESLT{n:03d}.DAT"
+        interrupted = backup.is_file() and (not results.is_file()
+                                            or results.stat().st_mtime < backup.stat().st_mtime)
+        if interrupted:          # a matrix kept by a finished solve ("Save matrix") is older than RESLT
+            if clear_solver_backup:
+                target = backup.with_name(backup.name + ".mcp-bak")
+                if target.exists():
+                    target.unlink()
+                backup.rename(target)
+                actions.append(f"{backup.name} (backup of an interrupted solution) renamed to "
+                               f"{target.name}")
+            else:
+                problems.append(f"{backup.name} is a backup of an interrupted solution: STRAP "
+                                "then offers 'Resume solution' and waits for an answer "
+                                "(manual 5, Setup 'Backup time'). Solve once in STRAP, or "
+                                "call again with clear_solver_backup=true to rename it.")
+    return problems, actions
+
+
 def split_solve_and_reports(text: str) -> tuple[str, str | None]:
     """STBatch starts the report while the solver is still running (laptop: the
     report file appeared in the same second the solver started, without
