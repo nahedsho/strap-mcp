@@ -208,9 +208,19 @@ model type included) instead of re-typing lines.
 
 **AutoSTRAP (DXF → STRAP)**
 - `autostrap_read_drawing` — units, extent, layers, suggested layer roles
-- `autostrap_convert` — beams and walls from parallel line pairs, columns from
-  closed shapes, beam depths from `20/70` texts; plane or multi-level space
-  models (walls as shell elements); optional dead/live beam loads
+- `autostrap_convert` — rules from the AutoSTRAP 2019 manual: beams and walls
+  from parallel line pairs, columns from closed shapes, beam depths from `20/70`
+  texts. Plane model = STRAP `MODEL GRID`, written as STRAP writes GRID models
+  (`COMP RECT H2 <width> H3 <depth>`, pinned `X1 X2 X3` by default); space model
+  over several levels (walls as shell elements, fixed base). With
+  `slab_thickness` every *space* (area enclosed by beams, walls, contours) is
+  meshed with shared boundary nodes; gaps < 2 cm are closed; areas enclosed by
+  contour lines inside a slab are openings; spaces below the minimum size are
+  skipped. Edge columns connect to the slab-edge node (offset reported).
+  Loads: `dead_load`/`live_load` (kN/m on beams), `slab_dead`/`slab_live`
+  (kN/m², element loads). The report's `beamd` part (also `beamd_lines.json`)
+  lists continuous beams (spans meeting at < 30°), spans, sections and end
+  supports by the manual's BEAMD transfer rules
 - `autostrap_inspect_dxf`, `autostrap_check_dxf`, `autostrap_status`
 
 **CroSec & steel tables**
@@ -233,8 +243,8 @@ model type included) instead of re-typing lines.
 
 1. `autostrap_read_drawing("plan.dxf")` → check units/extent, confirm the
    suggested layer roles with the user.
-2. `autostrap_convert(path, roles_json, model="space", levels_json="[3, 6]",
-   dead_load=10, live_load=5)` → `geom_in.dat`, `loads_in.dat` and a report of
+2. `autostrap_convert(path, roles_json, slab_thickness=0.2, slab_dead=2,
+   slab_live=3)` (plane GRID) or `model="space", levels_json="[3, 6]"` → `geom_in.dat`, `loads_in.dat` and a report of
    what was detected (and what was not).
 3. `strap_render_run_file(model="NEW", title="…", geom="geom_in.dat",
    loads="loads_in.dat", solve=True, reports=…)` and `strap_run`.
@@ -244,9 +254,11 @@ model type included) instead of re-typing lines.
 - Solving and exporting go through STBatch; ColW, Found and BeamD **design
   runs** have no documented headless trigger. Their settings are editable here;
   their project files (`.CLM`, BeamD, Found) are not decoded yet.
-- `autostrap_convert` does not mesh slabs, model wall openings, L/T flanges or
-  eccentric offsets, and depends on drawings that keep element types on separate
-  layers.
+- `autostrap_convert` meshes slabs only where beams, walls and contours are
+  parallel/perpendicular to the mesh direction (`slab_mesh_angle`); it does not
+  model wall openings, L/T flanges, rigid offsets (OFFS) or point loads, and
+  depends on drawings that keep element types on separate layers. BEAMD's own
+  files are binary: the `beamd` lines are data to enter/check in BEAMD.
 - Binary model/result files are not decoded (readers are held back pending a
   licence-terms review).
 - STRAP design parameters (`POSTPnnn.DAT`) are not decoded.
