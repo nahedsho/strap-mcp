@@ -43,6 +43,7 @@ from .geoin import read_geoin
 from .geometry import (
     VERIFIED_MODEL_TYPES,
     Copy,
+    Element,
     GeometryFile,
     Joint,
     Material,
@@ -56,6 +57,7 @@ from .lenient import describe_errors
 from .loads import (
     BeamLoad,
     Combination,
+    GlobalLoad,
     JointLoad,
     LoadsFile,
     Pressure,
@@ -312,7 +314,9 @@ def strap_geoin_to_geometry(path: str | None = None, model: int | None = None,
     "sf3, rotate, mat); property_units e.g. 'CM'. copies: [{ref_node, to:[x,y,z] "
     "or to_node, elem_inc, node_inc, nodes}]. rotations: [{beta, members}]. "
     "Each list may be a JSON array or a JSON string. Field names: joints "
-    "{no, x, y, z}; members {no, ja, jb, jc?, angle?}; restraints {codes "
+    "{no, x, y, z}; members {no, ja, jb, jc?, angle?}; elements {no, nodes}: 4 nodes "
+    "= QUAD in STRAP's order (x0,y0) (x1,y0) (x0,y1) (x1,y1), 3 nodes = TRIANGLE; "
+    "restraints {codes "
     "['X1'..'X6'] or 'X1 X2 X3', nodes [1, '5 TO 9']}; materials {name, e?, "
     "density?, pr?}; properties {no, kind, ...}; property_groups ['1 1 TO 10']. "
     "model_type: a REPLACE file is read as a SPACE model unless you give one; "
@@ -327,6 +331,7 @@ def strap_render_geometry(
     model_type: str | None = None,
     joints: JsonList = None,
     members: JsonList = None,
+    elements: JsonList = None,
     restraints: JsonList = None,
     materials: JsonList = None,
     properties: JsonList = None,
@@ -343,7 +348,7 @@ def strap_render_geometry(
     geom = GeometryFile(mode=mode)
 
     geom.add_joints(_json_list(joints, Joint), coord2d=coord2d, model_type=model_type)
-    geom.add_members(_json_list(members, Member))
+    geom.add_members(_json_list(members, Member), _json_list(elements, Element))
     geom.add_restraints(_json_list(restraints, Restraint))
     geom.add_materials(_json_list(materials, Material))
     geom.add_properties(_json_list(properties, Property), units=property_units)
@@ -381,7 +386,13 @@ def strap_render_geometry(
     "pressures items: {magnitude, elements ['163 TO 1304'], direction 'FX3P', "
     "global_axis}; for gravity on slabs set direction 'FX3P' and global_axis true "
     "(STRAP itself writes 'FX3P GL'): local pressure follows each element's normal, "
-    "which flips with the node order. "
+    "which flips with the node order. Point/partial beam loads: kind 'P' or 'DIST' "
+    "with values [a1..an] and positions [d1..dn] (XP: d1 from JA, then lengths "
+    "between points), e.g. {kind:'P', global_axis:true, values:[-2], positions:[1.5], "
+    "members:[1]}. global_loads: [{magnitude, corners:[[x1,y1],[x2,y2],[x3,y3]] "
+    "(corner, base-line end, height-line end), apply:'BEAM'|'ELEM'|'JOINT'}] - with "
+    "BEAM, STRAP itself distributes the area load to the surrounding beams - or raw "
+    "command strings. "
     "Returns text + path."
 ))
 @_friendly
@@ -406,7 +417,14 @@ def strap_render_loads(cases_json: JsonList = None, model_dir: str | None = None
         for comb in _as_list(item.get("combinations"), "combinations"):
             loads.combination(case, Combination(**comb))
         if item.get("global_loads"):
-            loads.add(case, "/ GLOBAL LOADS", item["global_loads"])
+            raw_gl = item["global_loads"]
+            raw_gl = [raw_gl] if isinstance(raw_gl, str) else _as_list(raw_gl, "global_loads")
+            if all(isinstance(g, dict) for g in raw_gl):
+                loads.global_loads(case, [GlobalLoad(**g) for g in raw_gl],
+                                   axis=item.get("global_axis", "X3"),
+                                   level=item.get("global_level"))
+            else:
+                loads.add(case, "/ GLOBAL LOADS", [str(g) for g in raw_gl])
 
     text = loads.render()
     path = _workspace(directory) / "loads_in.dat"
@@ -660,6 +678,7 @@ def strap_solve_and_report(
     restraints: JsonList = None,
     materials: JsonList = None,
     cases_json: JsonList = None,
+    elements: JsonList = None,
     model_dir: str | None = None,
     wait_s: float = 45,
     coord2d: bool = False,
@@ -672,7 +691,7 @@ def strap_solve_and_report(
 
     geom = strap_render_geometry(
         mode=mode, coord2d=coord2d, model_type=model_type, joints=joints, members=members,
-        restraints=restraints, materials=materials, properties=properties,
+        elements=elements, restraints=restraints, materials=materials, properties=properties,
         property_groups=property_groups, model_dir=str(directory),
     )
     if "path" not in geom:
@@ -1090,7 +1109,13 @@ def autostrap_read_drawing(path: str) -> dict:
     "drawing_scale=N for sheets drawn at 1:N. slab_thickness (m) meshes every 'space' "
     "(area enclosed by beams, walls, contours; openings = areas enclosed by contour "
     "lines inside a slab) with slab_element_size elements; slab_dead/slab_live are "
-    "element loads (kN/m2). dead_load/live_load: uniform kN/m on all beams. The "
+    "loads (kN/m2): slab_load_to='elements' (pressure on the slab elements) or "
+    "'beams' (STRAP's own global area loads with BEAM: STRAP distributes them to the "
+    "surrounding beams - needed for BEAMD; works without slab elements). "
+    "point_loads_json: [{x, y, dead?, live?}] kN - on a beam as a point beam load, "
+    "else at a model node. flanged_beams: a 3rd/4th parallel line beside a beam makes "
+    "it an L/T section (flange_thickness, default slab_thickness; plane models). "
+    "dead_load/live_load: uniform kN/m on all beams. The "
     "report includes 'beamd': continuous beams, spans and end supports by the "
     "AutoSTRAP->BEAMD rules. Writes geom_in.dat (+ loads_in.dat, beamd_lines.json) "
     "to model_dir; run with strap_render_run_file + strap_run, or apply to an existing "
@@ -1108,6 +1133,9 @@ def autostrap_convert(path: str, roles_json: str, model: str = "plane",
                       slab_thickness: float | None = None, slab_element_size: float = 1.0,
                       slab_min_size: float = 0.10, slab_mesh_angle: float = 0.0,
                       slab_dead: float | None = None, slab_live: float | None = None,
+                      slab_load_to: str = "elements", point_loads_json: str = "[]",
+                      flanged_beams: bool = False, flange_max: float = 1.5,
+                      flange_thickness: float | None = None,
                       model_dir: str | None = None, preview_lines: int = 40) -> dict:
     try:
         opts = ConvertOptions(
@@ -1119,7 +1147,10 @@ def autostrap_convert(path: str, roles_json: str, model: str = "plane",
             wall_element_size=wall_element_size, material=material,
             dead_load=dead_load, live_load=live_load, slab_thickness=slab_thickness,
             slab_element_size=slab_element_size, slab_min_size=slab_min_size,
-            slab_mesh_angle=slab_mesh_angle, slab_dead=slab_dead, slab_live=slab_live)
+            slab_mesh_angle=slab_mesh_angle, slab_dead=slab_dead, slab_live=slab_live,
+            slab_load_to=slab_load_to, point_loads=json.loads(point_loads_json or "[]"),
+            flanged_beams=flanged_beams, flange_max=flange_max,
+            flange_thickness=flange_thickness)
         dwg = read_drawing(licence.guard_path(path))
         result = convert_drawing(dwg, opts)
     except (OSError, RuntimeError, ValueError, TypeError, licence.ProtectedFileError) as exc:

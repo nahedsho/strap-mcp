@@ -172,6 +172,27 @@ model unstable and SOLVE gives no results. To copy or rebuild an existing model
 use `strap_geoin_to_geometry`, which replays its whole `GEOINnnn.DAT` (units and
 model type included) instead of re-typing lines.
 
+### Command lines accepted by a licensed STRAP (syntax probe)
+
+Built through STBatch (`MODEL NEW` + `GEOM`, then `LOADS`) with no errors, and
+read back from STRAP's own `GEOINnnn.DAT`:
+
+| Line | Meaning |
+|---|---|
+| `COORD 2` / `MODEL GRID` | grid model, 2 coordinates per node |
+| `1 COMP T H2 0.8 H3 0.6 T1 0.2 T2 0.12 MAT 1` | T beam: flange width, depth, web, flange thickness |
+| `2 COMP L H2 0.5 H3 0.6 T1 0.2 T2 0.12 MAT 1` | L beam |
+| `4 TH 0.2 MAT 1` | plate thickness |
+| `OFFS 1 GLO BX2 0.1` + `OFFS 1 5` | rigid offset group and its beams |
+| `BEAM` / `QUAD` / `TRIANGLE` headers | element types under `/ MEMBER INCIDENCES` |
+| `P GLOB FX3 -2.0 XP 1.5 B 1` | point load on a beam, 1.5 m from JA |
+| `DIST GLOB FX3 -1.0 -2.0 XP 1.0 2.0 B 2` | partial linear load (values, then distances) |
+| `FX3 -3.0 N 5` | joint load |
+| `GLOB X3` + `DIST -0.3 COORD 0 0 P 8 0 P 0 4 BEAM` | area load that STRAP distributes to the beams |
+
+Reaction sums from a GUI solve (expected 14.0 / 12.0 / 9.6 t) still have to
+confirm how the partial load and the area load are read.
+
 ## Tools (32)
 
 **Session & licence** — `strap_health`, `atir_confirm_licence`
@@ -218,7 +239,12 @@ model type included) instead of re-typing lines.
   contour lines inside a slab are openings; spaces below the minimum size are
   skipped. Edge columns connect to the slab-edge node (offset reported).
   Loads: `dead_load`/`live_load` (kN/m on beams), `slab_dead`/`slab_live`
-  (kN/m², element loads). The report's `beamd` part (also `beamd_lines.json`)
+  (kN/m²) as element pressure or, with `slab_load_to="beams"`, as STRAP's own
+  global area loads (`DIST … COORD … BEAM`) that STRAP distributes to the
+  beams (what BEAMD needs); `point_loads_json` (point beam loads or joint
+  loads). `flanged_beams=true`: a 3rd/4th parallel line makes an L/T section
+  (`COMP L|T H2 <flange width> H3 <depth> T1 <web> T2 <flange thickness>`).
+  The report's `beamd` part (also `beamd_lines.json`)
   lists continuous beams (spans meeting at < 30°), spans, sections and end
   supports by the manual's BEAMD transfer rules
 - `autostrap_inspect_dxf`, `autostrap_check_dxf`, `autostrap_status`
@@ -256,7 +282,7 @@ model type included) instead of re-typing lines.
   their project files (`.CLM`, BeamD, Found) are not decoded yet.
 - `autostrap_convert` meshes slabs only where beams, walls and contours are
   parallel/perpendicular to the mesh direction (`slab_mesh_angle`); it does not
-  model wall openings, L/T flanges, rigid offsets (OFFS) or point loads, and
+  model wall openings or rigid offsets (OFFS), and
   depends on drawings that keep element types on separate layers. BEAMD's own
   files are binary: the `beamd` lines are data to enter/check in BEAMD.
 - Binary model/result files are not decoded (readers are held back pending a

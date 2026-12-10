@@ -68,6 +68,21 @@ class Member(Lenient):
     angle: float | None = None     # beta angle
 
 
+class Element(Lenient):
+    """A plate element: 4 nodes -> under ``QUAD``, 3 nodes -> under ``TRIANGLE``
+    (headers from strcm.chm "Member incidences"; both accepted live).
+
+    QUAD node order: n1/n4 and n2/n3 are diagonally opposite corners, e.g.
+    (x0,y0) (x1,y0) (x0,y1) (x1,y1) - the order STRAP itself writes. Local x1
+    runs n1->n2, x2 towards n3."""
+
+    ALIASES = {"no": ("n", "id", "number", "element"),
+               "nodes": ("corners", "incidences", "list")}
+
+    no: int
+    nodes: list[int] = []
+
+
 class Restraint(Lenient):
     """A restraint: ``X1 X2 X6  node1 node2 ...``.
 
@@ -205,6 +220,21 @@ def member_line(m: Member) -> str:
     if m.angle is not None:
         s += f"  ANGLE  {_n(m.angle)}"
     return s
+
+
+def element_lines(elements: list[Element]) -> list[str]:
+    """``QUAD`` and ``TRIANGLE`` blocks of ``ne n1 n2 n3 (n4)`` lines."""
+    quads = [e for e in elements if len(e.nodes) == 4]
+    tris = [e for e in elements if len(e.nodes) == 3]
+    bad = [e.no for e in elements if len(e.nodes) not in (3, 4)]
+    if bad:
+        raise ValueError(f"elements {bad}: give 3 nodes (triangle) or 4 nodes (quad)")
+    out: list[str] = []
+    for header, group in (("QUAD", quads), ("TRIANGLE", tris)):
+        if group:
+            out.append(header)
+            out += [f"{e.no}  " + "  ".join(str(n) for n in e.nodes) for e in group]
+    return out
 
 
 def member_range(m1: int, m2: int, ja: int, jb: int, jc: int | None = None) -> str:
@@ -367,8 +397,15 @@ class GeometryFile:
             head.append(model_type_line(model_type))
         return self.section(JOINT_COORDINATES, head + lines)
 
-    def add_members(self, members: list[Member]) -> GeometryFile:
-        return self.section(MEMBER_INCIDENCES, [member_line(m) for m in members])
+    def add_members(self, members: list[Member],
+                    elements: list[Element] | None = None) -> GeometryFile:
+        """Beams, then elements under ``QUAD`` / ``TRIANGLE`` (with a leading
+        ``BEAM`` header when elements follow, as STRAP writes it)."""
+        lines = element_lines(elements or [])
+        beams = [member_line(m) for m in members]
+        if lines and beams:
+            beams.insert(0, "BEAM")
+        return self.section(MEMBER_INCIDENCES, beams + lines)
 
     def add_restraints(self, restraints: list[Restraint]) -> GeometryFile:
         return self.section(

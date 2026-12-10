@@ -43,6 +43,9 @@ class Mesh:
     skipped_small: int
     small_elements: int
     warnings: list[str] = field(default_factory=list)
+    # per slab space: rectangles (in the mesh frame) as global parallelograms
+    # (corner, end of base line, end of height line) - for area loads
+    areas: list[list[tuple[Point, Point, Point]]] = field(default_factory=list)
 
 
 class Frame:
@@ -226,7 +229,7 @@ def mesh_spaces(grid: Grid, members: list[Line], contours: list[Line],
     for k in range(len(info)):
         status.setdefault(k, "slab")
 
-    cells, nodes, seen = [], [], set()
+    cells, nodes, seen, areas = [], [], set(), []
     spaces = openings = skipped = small = 0
     for k, r in enumerate(info):
         if status[k] == "opening":
@@ -241,6 +244,8 @@ def mesh_spaces(grid: Grid, members: list[Line], contours: list[Line],
             skipped += 1
             continue
         spaces += 1
+        areas.append([(fr.glob((xs[a], ys[b])), fr.glob((xs[c], ys[b])), fr.glob((xs[a], ys[d])))
+                      for a, c, b, d in _rectangles(r["cells"])])
         for i, j in sorted(r["cells"], key=lambda c: (c[1], c[0])):
             if min(xs[i + 1] - xs[i], ys[j + 1] - ys[j]) < min_size - 1e-9:
                 small += 1
@@ -259,4 +264,35 @@ def mesh_spaces(grid: Grid, members: list[Line], contours: list[Line],
     if small:
         warnings.append(f"{small} slab element(s) have a side below the minimum element size: "
                         "lines in the drawing are closer than that - check the mesh")
-    return Mesh(cells, nodes, spaces, openings, skipped, small, warnings)
+    return Mesh(cells, nodes, spaces, openings, skipped, small, warnings, areas)
+
+
+def _rectangles(cells: list[tuple[int, int]]) -> list[tuple[int, int, int, int]]:
+    """Cover grid cells with few rectangles (i0, i1, j0, j1), half-open:
+    runs along each row, then identical runs in consecutive rows merged."""
+    rows: dict[int, list[int]] = {}
+    for i, j in cells:
+        rows.setdefault(j, []).append(i)
+    runs: list[tuple[int, int, int]] = []
+    for j, ii in rows.items():
+        ii.sort()
+        start = prev = ii[0]
+        for i in ii[1:] + [None]:
+            if i is not None and i == prev + 1:
+                prev = i
+                continue
+            runs.append((start, prev + 1, j))
+            if i is not None:
+                start = prev = i
+    open_: dict[tuple[int, int], list[int]] = {}
+    out = []
+    for i0, i1, j in sorted(runs, key=lambda r: (r[2], r[0])):
+        cur = open_.get((i0, i1))
+        if cur and cur[1] == j:
+            cur[1] = j + 1
+        else:
+            if cur:
+                out.append((i0, i1, cur[0], cur[1]))
+            open_[(i0, i1)] = [j, j + 1]
+    out += [(i0, i1, a, b) for (i0, i1), (a, b) in open_.items()]
+    return out
