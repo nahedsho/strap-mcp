@@ -61,6 +61,7 @@ from .loads import (
     Pressure,
     SupportDisplacement,
 )
+from .modelfiles import apply_to_model
 from .report import ReportTemplate, full_model_template
 from .results import parse_report
 from .solvehost import find_solver, solve_hosted
@@ -568,6 +569,37 @@ def strap_stop_job() -> dict:
     if not stopped:
         return {"ok": True, "stopped": [], "note": "no STRAP process of this MCP is running"}
     return {"ok": all(s["stopped"] for s in stopped), "stopped": stopped}
+
+
+@server.tool(description=(
+    "Apply a batch geometry file and/or an ASCII loads file to an EXISTING STRAP model "
+    "through STRAP's own documented text inputs - no STBatch, no binary files: the "
+    "geometry is written to GEOINnnn.DAT (first line REPLACE or ADD; STRAP rebuilds the "
+    "geometry from it when the user opens Geometry, manual 12.1.8) and the loads to "
+    "STATnnn.DAT (first line ASCII, manual 12.1.6.2). Originals are kept as *.mcp-orig; "
+    "out-of-date result files are moved to *.mcp-old. Refuses if the model is open in "
+    "STRAP (LOCKnnn.DAT). Give files (in model_dir) or text. Then in STRAP: open "
+    "Geometry once, Loads once, Solve. Use this to fix a copy of an existing model."
+))
+def strap_apply_to_model(model_dir: str, model: int = 1, geometry_file: str | None = None,
+                         loads_file: str | None = None, geometry_text: str | None = None,
+                         loads_text: str | None = None) -> dict:
+    cfg = _cfg()
+    if cfg.read_only:
+        return {"ok": False, "error": "read_only mode is enabled; refusing to change a model."}
+    folder = _resolve_dir(model_dir)
+    try:
+        if geometry_file:
+            geometry_text = licence.guard_path(folder / geometry_file).read_text(errors="replace")
+        if loads_file:
+            loads_text = licence.guard_path(folder / loads_file).read_text(errors="replace")
+    except (OSError, licence.ProtectedFileError) as exc:
+        return {"ok": False, "error": str(exc)}
+    if cfg.dry_run:
+        return {"ok": True, "dry_run": True, "note": "dry_run enabled; the model was NOT changed.",
+                "would_write": [n for n, t in ((f"GEOIN{model:03d}.DAT", geometry_text),
+                                               (f"STAT{model:03d}.DAT", loads_text)) if t]}
+    return apply_to_model(folder, model, geometry_text, loads_text)
 
 
 @server.tool(description=(
