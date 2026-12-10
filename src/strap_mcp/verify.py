@@ -1,7 +1,6 @@
 """Live verification kit (Track B) and headless exports through STBatch.
 
-Everything here *executes* STBatch, so callers must hold a licence declaration
-(see :mod:`strap_mcp.licence`); this module never checks licences itself.
+Everything here *executes* STBatch.
 
 * :func:`run_verification` — the Track B matrix, automated, in a fresh folder:
   B1 new model → geometry → loads → solve → report → parse; B6 edit the B1

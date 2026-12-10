@@ -14,7 +14,6 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import licence as _licence
 
 # Well-known candidate install locations (checked in order).
 _CANDIDATE_DIRS: tuple[str, ...] = (
@@ -49,9 +48,6 @@ class Config:
     launch_from: str = "model"             # STBatch working folder: model | install
     capture: bool = True                   # screenshot/text of STRAP windows before ending
 
-    # --- licence declaration (self-declared by the user, never verified) ----
-    licence: str | None = None             # STRAP_MCP_LICENCE: "licensed" | "trial"
-
     # --- output shaping ----------------------------------------------------
     delimiter: str = ","                   # delimiter used in delimited report output
 
@@ -79,7 +75,6 @@ class Config:
             capture=env.get("STRAP_MCP_CAPTURE", "1").strip().lower()
             not in {"0", "false", "no", "off"},
             delimiter=env.get("STRAP_MCP_DELIMITER", ","),
-            licence=env.get("STRAP_MCP_LICENCE"),
         )
 
         # Apply explicit overrides last so callers win.
@@ -127,8 +122,6 @@ class Config:
             "launch_from": self.launch_from,
             "capture": self.capture,
             "delimiter": self.delimiter,
-            "licence_declared": _licence.declared_mode(self.licence),
-            "licence_note": "self-declared by the user; this MCP never checks licences",
         }
 
 

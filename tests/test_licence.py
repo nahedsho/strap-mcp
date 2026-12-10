@@ -1,4 +1,4 @@
-"""Tests for licence *attestation*: declared by the user, never checked."""
+"""Licence/protection files are off-limits; the registry is never touched."""
 
 import re
 from pathlib import Path
@@ -8,36 +8,6 @@ import pytest
 from strap_mcp import licence
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "strap_mcp"
-
-
-@pytest.fixture(autouse=True)
-def _clean_session():
-    licence.clear()
-    yield
-    licence.clear()
-
-
-def test_no_declaration_blocks_execution():
-    payload = licence.require(None)
-    assert payload["ok"] is False
-    assert payload["licence_declaration_required"] is True
-    assert "Ask the user" in payload["error"]
-
-
-@pytest.mark.parametrize("value", ["licensed", "trial", "LICENSE", " Trial "])
-def test_env_declaration_allows_execution(value):
-    assert licence.require(value) is None
-
-
-def test_session_declaration_allows_execution():
-    assert licence.declare("trial") == "trial"
-    assert licence.require(None) is None
-
-
-def test_invalid_declaration_rejected():
-    with pytest.raises(ValueError):
-        licence.declare("cracked")
-    assert licence.require("maybe") is not None
 
 
 @pytest.mark.parametrize("name", [

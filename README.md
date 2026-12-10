@@ -12,8 +12,10 @@ decompiling of ATIR programs.
 
 > **Not affiliated with, or endorsed by, ATIR Software Ltd.** STRAP, BeamD,
 > AutoSTRAP and the other product names are trademarks of ATIR Software Ltd.
-> This is an independent interoperability tool for your own licensed or trial
-> installation.
+> This is an independent interoperability tool for your own STRAP installation.
+>
+> **EULA:** follow the rules of ATIR's End User Licence Agreement (EULA) before
+> using this MCP.
 >
 > **Engineering responsibility:** models, loads and results produced with this
 > tool must be checked by a qualified engineer.
@@ -26,21 +28,6 @@ MCP client ─▶ strap-mcp ─┤                                        ├─
      ▲                   └─ settings, sections, steel tables (text files)                         │
      └──────────── parsed results, model files (read-only decoders) ◀─────────────────────────────┘
 ```
-
-## Licence declaration — asked, never checked
-
-Running ATIR programs needs a licensed or trial installation. **This MCP never
-verifies that**: it does not read the Windows registry, never opens licence or
-protection files, and never calls ATIR's licence components. You declare it:
-
-- persistently with `STRAP_MCP_LICENCE=licensed` (or `trial`), or
-- per session: the assistant asks you, then calls `atir_confirm_licence`.
-
-Without a declaration everything that reads or writes files still works and
-`STRAP_MCP_DRY_RUN=1` writes run files without executing; only tools that launch
-an ATIR executable refuse. Licence-related files (`*.lic`, `*.hdn`,
-`LOCKUPD.ATR`, `DATT.DAT`, `atrlcc*`, …) are on a deny-list every file tool
-honours, and a test fails the build if source code touches the registry.
 
 ## Requirements
 
@@ -66,8 +53,7 @@ strap-mcp                    # speaks MCP over stdio
       "command": "strap-mcp",
       "env": {
         "STRAP_HOME": "C:\\STRAP",
-        "STRAP_MODEL_DIR": "C:\\Users\\you\\models",
-        "STRAP_MCP_LICENCE": "licensed"
+        "STRAP_MODEL_DIR": "C:\\Users\\you\\models"
       }
     }
   }
@@ -81,7 +67,6 @@ otherwise from a list of common folders (`C:\STRAP`, `C:\STRAP1`, `C:\ATIR`, …
 |---|---|
 | `STRAP_HOME` | ATIR install folder |
 | `STRAP_MODEL_DIR` | default working folder for models |
-| `STRAP_MCP_LICENCE` | `licensed` or `trial` (self-declared) |
 | `STRAP_MCP_READ_ONLY=1` | refuse every write and every STBatch run |
 | `STRAP_MCP_DRY_RUN=1` | write files but never execute STBatch; previews INI edits |
 | `STRAP_MCP_TIMEOUT_S` | max seconds per STBatch run (default 3600) |
@@ -193,20 +178,20 @@ read back from STRAP's own `GEOINnnn.DAT`:
 Reaction sums from a GUI solve (expected 14.0 / 12.0 / 9.6 t) still have to
 confirm how the partial load and the area load are read.
 
-## Tools (32)
+## Tools (31)
 
-**Session & licence** — `strap_health`, `atir_confirm_licence`
+**Session** — `strap_health`
 
 **STRAP models**
 - `strap_render_geometry` — batch geometry: joints, members, restraints,
   materials, sections (rectangular, tables, plates, all 8 computed `COMP`
   shapes), releases, springs, block copies, member rotation, raw sections
 - `strap_render_loads`, `strap_render_run_file`, `strap_render_report`
-- `strap_run`, `strap_solve_and_report` — run STBatch (licence declaration)
+- `strap_run`, `strap_solve_and_report` — run STBatch
 - `strap_job_status` — result of a background STBatch job
 - `strap_solve_hosted` — **experimental**: solve a built model by starting STRAP's
   solver the way STBatch does (`SOLVSCR.EXE MODELnnn HWND<window>`), with a hidden
-  MCP window as the parent that stays open for the whole solution (on a licensed
+  MCP window as the parent that stays open for the whole solution (on a real
   install the batch solve stopped once STBatch, the parent, had exited); records
   the messages the solver sends to its parent
 - `strap_stop_job` — end the STRAP processes this MCP's job started (only on
@@ -220,10 +205,8 @@ confirm how the partial load and the area load are read.
   geometry to its `GEOINnnn.DAT` (first line `REPLACE`; STRAP rebuilds the
   geometry when Geometry is opened, manual 12.1.8) and the loads to an ASCII
   `STATnnn.DAT` (manual 12.1.6.2); keeps the originals and moves stale results aside
-- `strap_export` — STAAD `.std`, StruCAD `.snf`, SDNF `.sdn` export (licence
-  declaration)
-- `strap_verify_install` — automated live checks for contributors (licence
-  declaration): new model + solve + report, ADD edit, a `MODEL GRID` grid, and
+- `strap_export` — STAAD `.std`, StruCAD `.snf`, SDNF `.sdn` export
+- `strap_verify_install` — automated live checks for contributors: new model + solve + report, ADD edit, a `MODEL GRID` grid, and
   an equilibrium check (reactions read back = applied load); the bad-input case
   (message box) only with `include_error_case=true`
 
@@ -289,7 +272,7 @@ confirm how the partial load and the area load are read.
   licence-terms review).
 - STRAP design parameters (`POSTPnnn.DAT`) are not decoded.
 - The live STBatch behaviour behind `strap_run`/`strap_export` still needs a run
-  of `strap_verify_install` on a licensed machine.
+  of `strap_verify_install` on a machine with STRAP.
 
 ## Development
 
