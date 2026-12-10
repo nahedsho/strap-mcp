@@ -1,0 +1,59 @@
+"""Pre-solve checks from the STRAP 2023 manual: a batch solve waits for the
+user when STRAP is already open (2.5.3.3), when an interrupted-solution backup
+makes STRAP offer 'Resume solution' (5 / Setup 'Backup time'), or when the
+model list ZZMODEL.DIR is missing (2.3.11)."""
+
+import os
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from strap_mcp.stbatch import running_strap_programs, solve_checks
+
+TMP = Path(__file__).parent / "_tmp_solve_checks"
+
+
+@pytest.fixture
+def home():
+    TMP.mkdir(exist_ok=True)
+    (TMP / "ZZMODEL.DIR").write_bytes(b"list")
+    (TMP / "GEOM001.DAT").write_bytes(b"g")
+    yield TMP
+    shutil.rmtree(TMP, ignore_errors=True)
+
+
+def test_no_checks_without_solve(home):
+    assert solve_checks("1", False, home, None) == ([], [])
+
+
+def test_running_strap_is_found_by_program_folder():
+    # this test's own python counts as "running from the install folder"
+    found = running_strap_programs(Path(sys.executable).parent)
+    assert any(r["pid"] == os.getpid() for r in found)
+    problems, _ = solve_checks("NEW", True, TMP, Path(sys.executable).parent)
+    assert problems and "Close STRAP" in problems[0]
+
+
+def test_interrupted_backup_blocks_and_can_be_renamed(home):
+    (home / "MATRX001.DAT").write_bytes(b"m")
+    problems, _ = solve_checks("1", True, home, None)
+    assert len(problems) == 1 and "Resume solution" in problems[0]
+    problems, actions = solve_checks("1", True, home, None, clear_solver_backup=True)
+    assert problems == [] and "renamed" in actions[0]
+    assert (home / "MATRX001.DAT.mcp-bak").is_file() and not (home / "MATRX001.DAT").exists()
+
+
+def test_matrix_kept_by_a_finished_solve_is_fine(home):
+    (home / "MATRX001.DAT").write_bytes(b"m")
+    time.sleep(0.05)
+    (home / "RESLT001.DAT").write_bytes(b"r")            # results newer: "Save matrix"
+    assert solve_checks("1", True, home, None) == ([], [])
+
+
+def test_missing_model_list(home):
+    (home / "ZZMODEL.DIR").unlink()
+    problems, _ = solve_checks("1", True, home, None)
+    assert "Recreate models list" in problems[0]

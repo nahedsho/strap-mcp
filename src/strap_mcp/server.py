@@ -64,7 +64,14 @@ from .loads import (
 from .report import ReportTemplate, full_model_template
 from .results import parse_report
 from .solvehost import find_solver, solve_hosted
-from .stbatch import ReportSpec, RunFile, run_solve_then_reports, stop_live
+from .stbatch import (
+    ReportSpec,
+    RunFile,
+    parse_run_file,
+    run_solve_then_reports,
+    solve_checks,
+    stop_live,
+)
 from .steeltab import (
     SHAPE_CODES,
     ColdFormedShape,
@@ -470,17 +477,22 @@ def strap_render_report(selection: str = "full", model_dir: str | None = None) -
     "once the solution has finished (STBatch would start them while the solver is "
     "still running). Runs in the background: if not finished within wait_s it "
     "returns status 'running' + job_id; continue with strap_job_status. One run at "
-    "a time. Needs a licence declaration; honours read_only/dry_run."
+    "a time. Before a SOLVE it refuses (with the reason) when STRAP is open, when an "
+    "interrupted solution backup MATRXnnn.DAT would make STRAP ask 'Resume solution' "
+    "(clear_solver_backup=true renames it), or when ZZMODEL.DIR is missing. Needs a "
+    "licence declaration; honours read_only/dry_run."
 ))
-def strap_run(run_file_text: str, model_dir: str | None = None, wait_s: float = 45) -> dict:
-    prepared = _prepare_run(run_file_text, model_dir)
+def strap_run(run_file_text: str, model_dir: str | None = None, wait_s: float = 45,
+              clear_solver_backup: bool = False) -> dict:
+    prepared = _prepare_run(run_file_text, model_dir, clear_solver_backup)
     if "run_path" not in prepared:
         return prepared
-    return jobs.launch("strap_run", lambda: _run_now(prepared["run_path"], prepared["directory"]),
-                       wait_s)
+    return jobs.launch("strap_run", lambda: {**_run_now(prepared["run_path"], prepared["directory"]),
+                                             "actions": prepared["actions"]}, wait_s)
 
 
-def _prepare_run(run_file_text: str, model_dir: str | None) -> dict:
+def _prepare_run(run_file_text: str, model_dir: str | None,
+                 clear_solver_backup: bool = False) -> dict:
     """Gates + run file. Returns {run_path, directory} or the refusal / dry-run dict."""
     cfg = _cfg()
     directory = _resolve_dir(model_dir)
@@ -511,7 +523,14 @@ def _prepare_run(run_file_text: str, model_dir: str | None) -> dict:
     if needs:
         needs["run_file"] = str(run_path)
         return needs
-    return {"run_path": run_path, "directory": directory}
+    plan = parse_run_file(run_file_text)
+    home = Path(plan.model_dir) if plan.model_dir else directory
+    problems, actions = solve_checks(plan.model, plan.solve, home, cfg.strap_dir,
+                                     clear_solver_backup)
+    if problems:
+        return {"ok": False, "status": "refused", "problems": problems, "actions": actions,
+                "run_file": str(run_path)}
+    return {"run_path": run_path, "directory": directory, "actions": actions}
 
 
 def _run_now(run_path: Path, directory: Path) -> dict:
@@ -561,7 +580,8 @@ def strap_stop_job() -> dict:
     "host_messages (what the solver sent to the parent window). Background job; needs "
     "a licence declaration."
 ))
-def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: float = 45) -> dict:
+def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: float = 45,
+                       clear_solver_backup: bool = False) -> dict:
     cfg = _cfg()
     directory = _resolve_dir(model_dir)
     refusal = _executor_gate(cfg)
@@ -576,6 +596,10 @@ def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: flo
     if busy:
         return {"ok": False, "status": "busy", "job_id": busy.id,
                 "error": f"job {busy.id} is still running; check it with strap_job_status"}
+    problems, actions = solve_checks(str(model), True, directory, cfg.strap_dir,
+                                     clear_solver_backup)
+    if problems:
+        return {"ok": False, "status": "refused", "problems": problems, "actions": actions}
 
     def work() -> dict:
         result = solve_hosted(model, directory, solver, timeout_s=cfg.timeout_s,

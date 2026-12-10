@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "strap-mcp"
-version = "0.3.1"
+version = "0.3.2"
 description = "Unofficial MCP server for ATIR structural software (STRAP, AutoSTRAP, CroSec, steel tables, BeamD/ColW/Found settings). Headless and file-based: DXF to STRAP conversion, STBatch runs, model and settings files. No GUI automation; licences are declared, never checked."
 readme = "README.md"
 requires-python = ">=3.10"

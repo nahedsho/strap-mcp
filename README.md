@@ -147,6 +147,22 @@ threads, open files and whether its parent is still alive.
 `FORCEnnn.DAT`/`MATRXnnn.DAT` without `RESLTnnn.DAT` means the stiffness matrix
 was assembled but the solution did not finish — usually an unstable model.
 
+### Before a solve (from the STRAP manual)
+
+A batch solve stops and waits for a user who is not there in these cases, so
+`strap_run` / `strap_solve_hosted` refuse up front and say why:
+
+| Condition | Manual | What to do |
+|---|---|---|
+| STRAP is already open on this computer | 2.5.3.3 Multiple user support: only one copy per user | close STRAP, run again |
+| `MATRXnnn.DAT` from an interrupted solution (no newer `RESLTnnn.DAT`) | 5 Solution / Setup "Backup time": STRAP offers *Resume solution* | solve once in STRAP, or `clear_solver_backup=true` (renames it to `.mcp-bak`) |
+| `ZZMODEL.DIR` missing for `MODEL n` | 2.3.11: copied models are not in the model list | STRAP *File > Add a file to list* or *Utilities > Recreate models list* |
+
+Solving from inside STRAP (documented, 2.6.3): STRAP's Utilities menu can run
+`stbatch <run file>` while STRAP stays open. Add an entry with `atir_ini_set`
+(section `UTILITIES`: `NumMenus`, `Name1`, `Command1=stbatch C:\models\run.dat`;
+needs `confirm_command=True`, and a path without spaces).
+
 ### Model type
 
 A `REPLACE` geometry file is read as a **space** model. Slabs and grids in the
