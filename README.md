@@ -265,6 +265,10 @@ Seen in the same run:
   continuous both work. Curved beams become a chain of straight beams.
   `column_offsets=true` (space) writes `OFFS` so off-centre columns keep their
   axis. `beam_piece_length` splits beams so results exist along spans.
+  One drawing per floor (space): `floor_drawings_json='[{"z": 6, "path": "f2.dxf"}]'`;
+  each level's beams and slabs come from its drawing, the columns and walls
+  under a level from that level's drawing (beams and slab mesh of the floor
+  below get nodes where they stand); levels not listed use `path`.
   The report's `beamd` part (also `beamd_lines.json`)
   lists continuous beams (spans meeting at < 30°), spans, sections, end
   supports by the manual's BEAMD transfer rules, their STRAP member numbers per
@@ -310,9 +314,9 @@ Seen in the same run:
   solver stop before the results; `strap_solve_diagnose` tries the remaining
   documented variants. Otherwise solve in STRAP and read results with the MCP.
 - `autostrap_convert` meshes slabs only where beams, walls and contours are
-  parallel/perpendicular to the mesh direction (`slab_mesh_angle`); all floors
-  of a space model use the same drawing (one drawing per floor is not done
-  yet); I, T and L shaped columns get direct properties (A, I2, I3), not STRAP's
+  parallel/perpendicular to the mesh direction (`slab_mesh_angle`); with one
+  drawing per floor, a column or wall standing on nothing below (no beam,
+  slab, column or wall) is only reported, not fixed; I, T and L shaped columns get direct properties (A, I2, I3), not STRAP's
   computed sections; it depends on drawings that keep element types on separate
   layers. BEAMD's own files are binary: the `beamd` lines are data to
   enter/check in BEAMD.

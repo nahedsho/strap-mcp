@@ -20,7 +20,8 @@ geometry file without the GUI:
   wall centre lines ("STRAP model - notes"). Beams are written as STRAP writes
   GRID beams: ``COMP RECT H2 <width> H3 <depth>``, no BETA;
 * **space model** (levels): columns and walls run from each level to the level
-  below, down to the base where fixed supports are created. Beams BETA 90
+  below, down to the base where fixed supports are created. One drawing for all
+  levels, or one per floor (:func:`build_model` with a level -> plan mapping). Beams BETA 90
   (local x2 vertical, H2 = depth), columns BETA = plan angle; walls are QUAD
   shell elements ``TH <t>``;
 * **slabs** (``slab_thickness``): element meshes in "spaces", see
@@ -28,14 +29,13 @@ geometry file without the GUI:
 * **BEAMD**: continuous beams and end supports by the transfer rules
   (:func:`beamd_lines`).
 
-Output: ``/ UNITS KN M``, coordinates in metres.
-
-Not done (reported in the result): wall openings, L/T flanges, rigid offsets
-(OFFS) for eccentric members, point loads, slab loads distributed to beams.
+Output: ``/ UNITS KN M`` (or ``/ Units M Ton``), coordinates in metres. What
+is not generated is listed in the report's ``not_generated``.
 """
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 from dataclasses import dataclass, field
@@ -1126,21 +1126,47 @@ class Model:
     report: dict
 
 
-def build_model(plan: Plan, opts: Options) -> Model:
-    opts.validate()
-    plane = opts.model == "plane"
-    levels = [0.0] if plane else sorted(opts.levels)
-    support = opts.support or ("pinned" if plane else "fixed")
+@dataclass
+class _Prep:
+    """One drawing prepared for the model: members split at their nodes, columns'
+    connection points, the slab mesh and the point-load points on it."""
+    plan: Plan
+    levels: list[float]
+    warnings: list[str]
+    targets: list[Point]
+    mesh: Mesh | None
+    load_pts: dict[int, Point]
+    beam_runs: list[tuple[Member, list[Point]]]
+    wall_runs: list[tuple[Member, list[Point]]]
+    offsets: list[float]
+
+    @property
+    def areas(self) -> list:
+        return [a for sp in (self.mesh.areas if self.mesh else []) for a in sp]
+
+    def standing_points(self) -> list[Point]:
+        """Plan points where this drawing's columns and walls meet the floor below."""
+        return list(self.targets) + [p for _, pts in self.wall_runs for p in pts]
+
+
+def _prepare(plan: Plan, opts: Options, plane: bool, levels: list[float],
+             loads: dict[int, Point], below: list[Point] = ()) -> _Prep:
+    """Mesh and split one drawing. ``below`` = points where the storey above
+    (from another drawing) stands on this drawing's floor: beams are split and
+    slab mesh lines pass there, so those columns and walls connect."""
     warnings = list(plan.warnings)
     slab_on = opts.slab_thickness is not None
     slab_to_beams = opts.slab_load_to.startswith("beams") and bool(opts.slab_dead or opts.slab_live)
     need_spaces = slab_on or slab_to_beams
     lines = [(m.a, m.b) for m in plan.members] + (plan.contours if need_spaces else [])
     targets = column_targets(plan.columns, lines, opts.snap)
-    load_pts = [(float(pl["x"]), float(pl["y"])) for pl in opts.point_loads]
+    keys = list(loads)
+    load_pts = [loads[i] for i in keys]
+    below = list(below)
     mesh = None
     if need_spaces:
-        mesh, targets, load_pts, why = _make_mesh(plan, targets, opts, load_pts)
+        mesh, targets, extra, why = _make_mesh(plan, targets, opts, load_pts + below)
+        load_pts, below = extra[:len(load_pts)], extra[len(load_pts):]
         if why:
             warnings.append(why)
         elif mesh:
@@ -1155,17 +1181,7 @@ def build_model(plan: Plan, opts: Options) -> Model:
                         "(slab stiffness counted twice) - use one or the other")
     opening_pts = [pt for m in plan.members for o in m.openings for pt in (o["a"], o["b"])]
     split = _split_points(plan.members, targets, opts.snap,
-                          (mesh.nodes if mesh and slab_on else []) + opening_pts)
-
-    def in_opening(wall: Member, p: Point, z_rel: float | None = None) -> bool:
-        """p (and the height above the level) strictly inside one of the wall's openings."""
-        for o in wall.openings:
-            t, _ = _project(p, o["a"], o["b"])
-            if opts.snap < t < math.dist(o["a"], o["b"]) - opts.snap:
-                if z_rel is None or o["sill"] < z_rel < o["sill"] + o["height"]:
-                    return True
-        return False
-
+                          (mesh.nodes if mesh and slab_on else []) + opening_pts + below)
     beam_runs: list[tuple[Member, list[Point]]] = []
     wall_runs: list[tuple[Member, list[Point]]] = []
     for m, pts in zip(plan.members, split):
@@ -1176,6 +1192,112 @@ def build_model(plan: Plan, opts: Options) -> Model:
             wall_runs.append((m, pts))
         else:
             wall_runs.append((m, _subdivide(pts, opts.wall_element_size)))
+    return _Prep(plan=plan, levels=levels, warnings=warnings, targets=targets, mesh=mesh,
+                 load_pts=dict(zip(keys, load_pts)), beam_runs=beam_runs, wall_runs=wall_runs,
+                 offsets=[math.dist(c.center, t) for c, t in zip(plan.columns, targets)])
+
+
+def _prepare_all(plans: dict[float, Plan], levels: list[float], opts: Options, plane: bool,
+                 load_xy: list[Point]) -> tuple[dict[float, _Prep], list[_Prep], list[str]]:
+    """Prepare each distinct drawing once. With several drawings, a floor's
+    drawing also gets the points where the storey above stands on it; that can
+    add nodes to the storey above's walls in turn, so repeat until stable."""
+    distinct: list[Plan] = []
+    for z in levels:
+        if all(plans[z] is not p for p in distinct):
+            distinct.append(plans[z])
+    own = {id(p): [z for z in levels if plans[z] is p] for p in distinct}
+
+    def loads_for(p: Plan) -> dict[int, Point]:
+        out = {}
+        for i, (pl, xy) in enumerate(zip(opts.point_loads, load_xy)):
+            z = float(pl.get("z", levels[-1]))
+            if (z in own[id(p)]) or (len(distinct) == 1):
+                out[i] = xy
+        return out
+
+    if len(distinct) == 1:
+        p = distinct[0]
+        prep = _prepare(p, opts, plane, own[id(p)], loads_for(p))
+        return {z: prep for z in levels}, [prep], []
+
+    preps = {id(p): _prepare(copy.deepcopy(p), opts, plane, own[id(p)], loads_for(p))
+             for p in distinct}
+    used_below: dict[int, tuple] = {id(p): () for p in distinct}
+    warnings: list[str] = []
+    for _ in range(6):
+        changed = False
+        for p in distinct:
+            pts: list[Point] = []
+            for z in own[id(p)]:
+                i = levels.index(z)
+                if i + 1 < len(levels) and plans[levels[i + 1]] is not p:
+                    pts += preps[id(plans[levels[i + 1]])].standing_points()
+            key = tuple(sorted({(round(x, 4), round(y, 4)) for x, y in pts}))
+            if key != used_below[id(p)]:
+                used_below[id(p)] = key
+                preps[id(p)] = _prepare(copy.deepcopy(p), opts, plane, own[id(p)],
+                                        loads_for(p), [tuple(k) for k in key])
+                changed = True
+        if not changed:
+            break
+    else:
+        warnings.append("drawings per floor: the nodes where storeys stand on each other did "
+                        "not settle; check the column/wall connections between floors")
+    for prep in preps.values():
+        tag = "levels " + ", ".join(f"{z:g}" for z in prep.levels)
+        prep.warnings = [f"{tag}: {w}" for w in prep.warnings]
+    order = [preps[id(p)] for p in distinct]
+    return {z: preps[id(plans[z])] for z in levels}, order, warnings
+
+
+def _detected(plan: Plan) -> dict:
+    beams = [m for m in plan.members if m.kind == "beam"]
+    walls = [m for m in plan.members if m.kind == "wall"]
+    return {
+        "beams": len(beams), "walls": len(walls), "columns": len(plan.columns),
+        "contour_lines": len(plan.contours),
+        "beam_depths_from_text": plan.texts_used,
+        "beam_sections": sorted({(round(m.width, 3), round(m.depth, 3)) for m in beams}),
+        "wall_thicknesses": sorted({round(m.width, 3) for m in walls}),
+        "column_shapes": sorted({c.shape for c in plan.columns}),
+    }
+
+
+def build_model(plan: Plan | dict[float, Plan], opts: Options) -> Model:
+    """Build the STRAP model. ``plan`` is one drawing for every level, or (space
+    models) a mapping level -> drawing: each floor's beams and slabs come from
+    its own drawing, and the columns and walls between a level and the level
+    below come from the upper level's drawing (AutoSTRAP: "columns and walls
+    run from each level to the level below")."""
+    opts.validate()
+    plane = opts.model == "plane"
+    levels = [0.0] if plane else sorted(opts.levels)
+    support = opts.support or ("pinned" if plane else "fixed")
+    if isinstance(plan, dict):
+        plans = {float(z): p for z, p in plan.items()}
+        if plane and len({id(p) for p in plans.values()}) > 1:
+            raise ValueError("one drawing per floor needs model='space'")
+        if not plane and sorted(plans) != levels:
+            raise ValueError(f"drawings given for levels {sorted(plans)}, but levels are {levels}")
+        if plane:
+            plans = {0.0: next(iter(plans.values()))}
+    else:
+        plans = {z: plan for z in levels}
+    slab_on = opts.slab_thickness is not None
+    load_xy = [(float(pl["x"]), float(pl["y"])) for pl in opts.point_loads]
+    prep_at, preps, warnings = _prepare_all(plans, levels, opts, plane, load_xy)
+    multi = len(preps) > 1
+    warnings = [w for p in preps for w in p.warnings] + warnings
+
+    def in_opening(wall: Member, p: Point, z_rel: float | None = None) -> bool:
+        """p (and the height above the level) strictly inside one of the wall's openings."""
+        for o in wall.openings:
+            t, _ = _project(p, o["a"], o["b"])
+            if opts.snap < t < math.dist(o["a"], o["b"]) - opts.snap:
+                if z_rel is None or o["sill"] < z_rel < o["sill"] + o["height"]:
+                    return True
+        return False
 
     coords: dict[int, tuple[float, float, float]] = {}
     per_level: dict[float, _Nodes] = {}
@@ -1213,7 +1335,8 @@ def build_model(plan: Plan, opts: Options) -> Model:
         return prop_ids[key]
 
     for z in levels:
-        for m, pts in beam_runs:
+        P = prep_at[z]
+        for m, pts in P.beam_runs:
             fl, fr_ = m.flange
             tf = opts.flange_thickness or opts.slab_thickness
             if plane and (fl or fr_) and tf:
@@ -1239,9 +1362,9 @@ def build_model(plan: Plan, opts: Options) -> Model:
                 groups.setdefault(p, []).append(mem_no)
                 beam_ids.append(mem_no)
                 beam_segs.append((mem_no, coords[na][:2], coords[nb][:2], z))
-        if slab_on and mesh and mesh.cells:
+        if slab_on and P.mesh and P.mesh.cells:
             p = prop(("slab", round(opts.slab_thickness, 4)), f"TH  {opts.slab_thickness:.4g}")
-            for quad in mesh.cells:
+            for quad in P.mesh.cells:
                 mem_no += 1
                 ns = [node(q, z) for q in quad]
                 used.update(ns)
@@ -1250,8 +1373,10 @@ def build_model(plan: Plan, opts: Options) -> Model:
                 slab_ids.append(mem_no)
 
     unconnected: list[Point] = []
-    offsets = [math.dist(c.center, t) for c, t in zip(plan.columns, targets)]
+    floating_cols: list[str] = []
+    floating_wall_nodes = 0
     if plane:
+        P = preps[0]
         nodes0 = per_level.get(0.0)
 
         def existing(p: Point) -> int | None:
@@ -1260,26 +1385,33 @@ def build_model(plan: Plan, opts: Options) -> Model:
             k = nodes0.find(p)
             return numbers.get((0.0, k)) if k is not None else None
 
-        for c, t in zip(plan.columns, targets):
+        for c, t in zip(P.plan.columns, P.targets):
             n = existing(t)
             if n is not None and n in used:
                 supports.add(n)
             else:
                 unconnected.append(c.center)
-        for wall, _pts in wall_runs:           # supports at the model's nodes on the wall line
+        for wall, _pts in P.wall_runs:          # supports at the model's nodes on the wall line
             for n in used:
                 x, y, _ = coords[n]
                 t, off = _project((x, y), wall.a, wall.b)
                 if (-opts.snap <= t <= wall.length + opts.snap and off <= opts.snap
                         and not in_opening(wall, (x, y))):
                     supports.add(n)
-        if wall_runs and not supports:
+        if P.wall_runs and not supports:
             warnings.append("plane model: walls become supports only where beams or slab "
                             "elements meet them; none do")
     else:
         below = [opts.base] + levels[:-1]
+        storey_nodes: dict[float, set[int]] = {}     # nodes of the columns/walls under level z
         for z_top, z_bot in zip(levels, below):
-            for c, t in zip(plan.columns, targets):
+            P = prep_at[z_top]
+            mine = storey_nodes.setdefault(z_top, set())
+            under = used | storey_nodes.get(z_bot, set())
+
+            def stands(n: int) -> bool:
+                return z_bot == opts.base or n in under
+            for c, t in zip(P.plan.columns, P.targets):
                 if c.shape == "rect":
                     key = ("col", round(c.dims["a"], 4), round(c.dims["b"], 4))
                     p = prop(key, f"COMPUTE  RECT  H2  {c.dims['b']:.4g}  H3  {c.dims['a']:.4g}")
@@ -1294,7 +1426,11 @@ def build_model(plan: Plan, opts: Options) -> Model:
                 nt = node(t, z_top)
                 if nt not in used:
                     unconnected.append(c.center)
-                beam_lines.append(f"{mem_no}  {node(t, z_bot)}  {nt}  ANGLE  {beta:.6g}")
+                nb = node(t, z_bot)
+                if multi and not stands(nb):
+                    floating_cols.append(f"({c.center[0]:.2f}, {c.center[1]:.2f}) at {z_bot:g}")
+                mine.update((nb, nt))
+                beam_lines.append(f"{mem_no}  {nb}  {nt}  ANGLE  {beta:.6g}")
                 groups.setdefault(p, []).append(mem_no)
                 column_ids.append(mem_no)
                 dx, dy = c.center[0] - t[0], c.center[1] - t[1]
@@ -1304,7 +1440,7 @@ def build_model(plan: Plan, opts: Options) -> Model:
                     offs_members.setdefault(k, []).append(mem_no)
             h = z_top - z_bot
             nv = max(1, math.ceil(h / opts.wall_element_size - 1e-9))
-            for m, pts in wall_runs:
+            for m, pts in P.wall_runs:
                 p = prop(("wall", round(m.width, 4)), f"TH  {m.width:.4g}")
                 rel = {round(h * r / nv, 6) for r in range(nv + 1)}
                 for o in m.openings:            # element lines at sill and head
@@ -1312,6 +1448,7 @@ def build_model(plan: Plan, opts: Options) -> Model:
                         if opts.snap < zr < h - opts.snap:
                             rel.add(round(zr, 6))
                 rel = sorted(rel)
+                bottom: set[int] = set()
                 for a, b in zip(pts, pts[1:]):
                     mid = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)
                     for r0, r1 in zip(rel, rel[1:]):
@@ -1325,12 +1462,23 @@ def build_model(plan: Plan, opts: Options) -> Model:
                         quad_lines.append(f"{mem_no}  {n1}  {n2}  {n3}  {n4}")
                         groups.setdefault(p, []).append(mem_no)
                         wall_ids.append(mem_no)
+                        mine.update((n1, n2, n3, n4))
+                        if r0 == rel[0]:
+                            bottom.update((n1, n2))
+                if multi:
+                    floating_wall_nodes += sum(1 for n in bottom if not stands(n))
         supports.update(n for n, (_, _, z) in coords.items() if abs(z - opts.base) < 1e-9)
     if unconnected:
         warnings.append(
             f"{len(unconnected)} column(s) touch no beam, wall or slab"
             + (" and got no support" if plane else " at their top")
             + ": " + ", ".join(f"({x:.2f}, {y:.2f})" for x, y in unconnected[:10]))
+    if floating_cols:
+        warnings.append(f"{len(floating_cols)} column(s) of an upper drawing stand on no beam, "
+                        "slab, column or wall of the floor below: " + ", ".join(floating_cols[:10]))
+    if floating_wall_nodes:
+        warnings.append(f"{floating_wall_nodes} wall bottom node(s) of an upper drawing stand on "
+                        "no beam, slab, column or wall of the floor below")
 
     geom = GeometryFile("REPLACE")
     if opts.force_unit.upper() == "TON":
@@ -1367,8 +1515,9 @@ def build_model(plan: Plan, opts: Options) -> Model:
     point_beam: dict[str, list[BeamLoad]] = {"dead": [], "live": []}
     point_joint: dict[str, list[JointLoad]] = {"dead": [], "live": []}
     not_applied = []
-    for pl, pt in zip(opts.point_loads, load_pts):
+    for i, pl in enumerate(opts.point_loads):
         z = float(pl.get("z", levels[-1]))
+        pt = prep_at[z].load_pts.get(i, load_xy[i]) if z in prep_at else load_xy[i]
         hit = None
         for no, a, b, zz in beam_segs:
             if abs(zz - z) > 1e-9:
@@ -1398,41 +1547,45 @@ def build_model(plan: Plan, opts: Options) -> Model:
 
     loads_text = None
     lf = LoadsFile()
-    areas = [a for sp in (mesh.areas if mesh else []) for a in sp]
+    any_areas = any(p.areas for p in preps)
     # one-way slabs (AutoSTRAP "Beam loads - unidirectional", 50% to each end):
     # a rectangular space spanning along x sends q*Lx/2 per metre to its two
     # edges across x, if those edges are beams. Other spaces: two-way (STRAP).
     oneway_lines: list[tuple[float, list[int]]] = []     # (width factor, beam members)
-    oneway_fallback: list = []
+    oneway_fallback: dict[int, list] = {id(p): [] for p in preps}
     oneway_lost: list[str] = []
-    if opts.slab_load_to in ("beams_x", "beams_y") and mesh:
-        for sp in mesh.areas:
-            if len(sp) != 1:
-                oneway_fallback += sp
+    if opts.slab_load_to in ("beams_x", "beams_y"):
+        for P in preps:
+            if not P.mesh:
                 continue
-            c0, c1, c2 = sp[0]
-            bx = (c1[0] - c0[0], c1[1] - c0[1])          # mesh-frame x side
-            by = (c2[0] - c0[0], c2[1] - c0[1])          # mesh-frame y side
-            span, along = (bx, by) if opts.slab_load_to == "beams_x" else (by, bx)
-            L = math.hypot(*span)
-            start = c0
-            for edge_start in (start, (start[0] + span[0], start[1] + span[1])):
-                edge_end = (edge_start[0] + along[0], edge_start[1] + along[1])
-                for z in levels:
-                    ids = [no for no, a, b, zz in beam_segs if abs(zz - z) < 1e-9
-                           and _project(a, edge_start, edge_end)[1] <= opts.snap
-                           and _project(b, edge_start, edge_end)[1] <= opts.snap
-                           and -opts.snap <= _project(a, edge_start, edge_end)[0]
-                           <= math.dist(edge_start, edge_end) + opts.snap
-                           and -opts.snap <= _project(b, edge_start, edge_end)[0]
-                           <= math.dist(edge_start, edge_end) + opts.snap]
-                    if ids:
-                        oneway_lines.append((L / 2, ids))
-                    else:
-                        oneway_lost.append(f"({edge_start[0]:.2f},{edge_start[1]:.2f})-"
-                                           f"({edge_end[0]:.2f},{edge_end[1]:.2f})")
-        if oneway_fallback:
-            warnings.append(f"{len(oneway_fallback)} slab area(s) in non-rectangular spaces "
+            for sp in P.mesh.areas:
+                if len(sp) != 1:
+                    oneway_fallback[id(P)] += sp
+                    continue
+                c0, c1, c2 = sp[0]
+                bx = (c1[0] - c0[0], c1[1] - c0[1])          # mesh-frame x side
+                by = (c2[0] - c0[0], c2[1] - c0[1])          # mesh-frame y side
+                span, along = (bx, by) if opts.slab_load_to == "beams_x" else (by, bx)
+                L = math.hypot(*span)
+                start = c0
+                for edge_start in (start, (start[0] + span[0], start[1] + span[1])):
+                    edge_end = (edge_start[0] + along[0], edge_start[1] + along[1])
+                    for z in P.levels:
+                        ids = [no for no, a, b, zz in beam_segs if abs(zz - z) < 1e-9
+                               and _project(a, edge_start, edge_end)[1] <= opts.snap
+                               and _project(b, edge_start, edge_end)[1] <= opts.snap
+                               and -opts.snap <= _project(a, edge_start, edge_end)[0]
+                               <= math.dist(edge_start, edge_end) + opts.snap
+                               and -opts.snap <= _project(b, edge_start, edge_end)[0]
+                               <= math.dist(edge_start, edge_end) + opts.snap]
+                        if ids:
+                            oneway_lines.append((L / 2, ids))
+                        else:
+                            oneway_lost.append(f"({edge_start[0]:.2f},{edge_start[1]:.2f})-"
+                                               f"({edge_end[0]:.2f},{edge_end[1]:.2f})")
+        n_fallback = sum(map(len, oneway_fallback.values()))
+        if n_fallback:
+            warnings.append(f"{n_fallback} slab area(s) in non-rectangular spaces "
                             "loaded two-way (STRAP distributes) instead of one-way")
         if oneway_lost:
             warnings.append(f"{len(oneway_lost)} one-way slab edge(s) have no beam (wall or "
@@ -1442,7 +1595,7 @@ def build_model(plan: Plan, opts: Options) -> Model:
                                ("LIVE", "live", opts.live_load, opts.slab_live)):
         on_beams = bool(wb and beam_ids)
         on_slab = bool(ws and slab_ids) and opts.slab_load_to == "elements"
-        to_beams = bool(ws and areas) and opts.slab_load_to.startswith("beams")
+        to_beams = bool(ws and any_areas) and opts.slab_load_to.startswith("beams")
         selfw = opts.self_weight and key == "dead"
         if not (on_beams or on_slab or to_beams or point_beam[key] or point_joint[key] or selfw):
             continue
@@ -1460,9 +1613,12 @@ def build_model(plan: Plan, opts: Options) -> Model:
         if point_joint[key]:
             lf.joint_loads(case, point_joint[key])
         if to_beams:
-            two_way = areas if opts.slab_load_to == "beams" else oneway_fallback
-            if two_way:   # STRAP distributes the slab load to the surrounding beams
-                for z in ([None] if plane else levels):    # every floor of a space model
+            # STRAP distributes the slab load to the surrounding beams; every floor of a
+            # space model gets the spaces of its own drawing
+            for z in ([None] if plane else levels):
+                P = prep_at[levels[0] if z is None else z]
+                two_way = P.areas if opts.slab_load_to == "beams" else oneway_fallback[id(P)]
+                if two_way:
                     lf.global_loads(case, [GlobalLoad(magnitude=-abs(ws), apply="BEAM",
                                                       corners=[[round(v, 6) for v in c] for c in a])
                                            for a in two_way], level=z)
@@ -1481,8 +1637,7 @@ def build_model(plan: Plan, opts: Options) -> Model:
     if lf._cases:
         loads_text = lf.render()
 
-    beams = [m for m in plan.members if m.kind == "beam"]
-    walls = [m for m in plan.members if m.kind == "wall"]
+    all_members = [m for P in preps for m in P.plan.members]
     not_generated = []
     if not (opts.column_offsets and not plane):
         not_generated.append("rigid offsets (OFFS) for off-centre columns: they are connected "
@@ -1491,11 +1646,20 @@ def build_model(plan: Plan, opts: Options) -> Model:
     if not plane and opts.flanged_beams:
         not_generated.append("L/T sections in space models (rectangular used; verified in "
                              "plane/GRID models only)")
-    flanged = [m for m in plan.members if m.kind == "beam" and m.flange != (0.0, 0.0)]
+    flanged = [m for m in all_members if m.kind == "beam" and m.flange != (0.0, 0.0)]
     if flanged and plane and not (opts.flange_thickness or opts.slab_thickness):
         warnings.append("flanges found but no flange_thickness/slab_thickness: rectangular used")
     if not slab_on:
         not_generated.insert(0, "slab elements (give slab_thickness to mesh the spaces)")
+    offsets = [d for P in preps for d in P.offsets]
+    if multi:
+        detected = [{"levels": P.levels, **_detected(P.plan)} for P in preps]
+        unpaired: dict[str, int] = {}
+        for P in preps:
+            for k, v in P.plan.unpaired.items():
+                unpaired[k] = unpaired.get(k, 0) + v
+    else:
+        detected, unpaired = _detected(preps[0].plan), preps[0].plan.unpaired
     report = {
         "model": opts.model,
         "model_type": "GRID" if plane else "SPACE",
@@ -1506,7 +1670,8 @@ def build_model(plan: Plan, opts: Options) -> Model:
         "wall_elements": len(quad_lines) - len(slab_ids),
         "slab_elements": len(slab_ids),
         "slab_load_to": opts.slab_load_to,
-        "slab_area_loads": len(areas) if opts.slab_load_to == "beams" else len(oneway_fallback),
+        "slab_area_loads": (sum(len(P.areas) for P in preps) if opts.slab_load_to == "beams"
+                            else sum(map(len, oneway_fallback.values()))),
         "slab_oneway_beam_loads": len(oneway_lines),
         "point_loads": {"on_beams": sum(map(len, point_beam.values())),
                         "at_nodes": sum(map(len, point_joint.values())),
@@ -1517,40 +1682,60 @@ def build_model(plan: Plan, opts: Options) -> Model:
         "supports": len(supports),
         "support_type": support,
         "properties": len(props),
-        "detected": {
-            "beams": len(beams), "walls": len(walls), "columns": len(plan.columns),
-            "contour_lines": len(plan.contours),
-            "beam_depths_from_text": plan.texts_used,
-            "beam_sections": sorted({(round(m.width, 3), round(m.depth, 3)) for m in beams}),
-            "wall_thicknesses": sorted({round(m.width, 3) for m in walls}),
-            "column_shapes": sorted({c.shape for c in plan.columns}),
-        },
+        "detected": detected,
         "wall_openings": [{"from": [round(v, 3) for v in o["a"]], "to": [round(v, 3) for v in o["b"]],
                            "width": round(math.dist(o["a"], o["b"]), 3), "sill": round(o["sill"], 3),
                            "height": round(o["height"], 3), "text": o["text"]}
-                          for m in plan.members for o in m.openings],
+                          for m in all_members for o in m.openings],
         "columns_connected_off_centre": sum(1 for d in offsets if d > opts.snap),
         "max_column_offset_m": round(max(offsets, default=0.0), 3),
-        "unpaired_lines": plan.unpaired,
+        "unpaired_lines": unpaired,
         "warnings": warnings,
         "not_generated": not_generated,
-        "beamd": _beamd_with_numbers(beamd_lines(plan.members, plan.columns, targets, opts.snap),
-                                     beam_segs, per_level, numbers, supports, levels, plane,
-                                     opts.base, opts.snap),
+        "beamd": _beamd_all(preps, beam_segs, per_level, numbers, supports, levels, plane, opts),
         "conventions": (
             f"units {opts.force_unit.upper()}/M. plane = MODEL GRID (COORD 2): beams 'COMPUTE RECT H2 <width> H3 "
             "<depth>' as STRAP writes GRID beams; supports X1 X2 X3 (pinned) or X1..X6 (fixed); "
             "slab QUADs 'TH <t>', nodes (x0,y0) (x1,y0) (x0,y1) (x1,y1). space: beams ANGLE 90 "
             "(H2 = depth), columns from lower to upper node, ANGLE = plan angle of side H3"),
     }
-    if mesh:
-        report["slab"] = {"thickness_m": opts.slab_thickness, "spaces": mesh.spaces,
-                          "openings": mesh.openings, "element_size_m": opts.slab_element_size,
-                          "mesh_angle_deg": opts.slab_mesh_angle,
-                          "spaces_too_small": mesh.skipped_small}
-    if not plan.members and not plan.columns:
+    if multi:
+        report["drawings"] = len(preps)
+    slab = [{"thickness_m": opts.slab_thickness, "spaces": P.mesh.spaces,
+             "openings": P.mesh.openings, "element_size_m": opts.slab_element_size,
+             "mesh_angle_deg": opts.slab_mesh_angle, "spaces_too_small": P.mesh.skipped_small,
+             **({"levels": P.levels} if multi else {})} for P in preps if P.mesh]
+    if slab:
+        report["slab"] = slab if multi else slab[0]
+    if not any(P.plan.members or P.plan.columns for P in preps):
         report["warnings"].append("no structural elements found with the given layer roles")
     return Model(geometry=geom.render(), loads=loads_text, report=report)
+
+
+def _beamd_all(preps: list[_Prep], beam_segs, per_level, numbers, supports, levels,
+               plane: bool, opts: Options) -> dict:
+    """BEAMD lines per drawing; with several drawings the names get the drawing's
+    levels (e.g. 'L3-B1') and only the lowest drawing's columns get support nodes."""
+    out = None
+    for P in preps:
+        bd = _beamd_with_numbers(beamd_lines(P.plan.members, P.plan.columns, P.targets, opts.snap),
+                                 [s for s in beam_segs if s[3] in P.levels], per_level, numbers,
+                                 supports, levels, plane, opts.base, opts.snap)
+        if len(preps) == 1:
+            return bd
+        tag = "L" + "+".join(f"{z:g}" for z in P.levels)
+        for item in bd["beams"] + bd["columns"]:
+            item["name"] = f"{tag}-{item['name']}"
+            item["levels"] = P.levels
+        if levels[0] not in P.levels:
+            for c in bd["columns"]:
+                c["support_node"] = None
+        if out is None:
+            out = bd
+        else:
+            out["beams"] += bd["beams"]
+            out["columns"] += bd["columns"]
+    return out
 
 
 def convert(dwg: Drawing, opts: Options) -> Model:
