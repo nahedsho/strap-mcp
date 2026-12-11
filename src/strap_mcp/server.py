@@ -36,7 +36,7 @@ from .autostrap import audit_dxf, parse_dxf
 from .config import Config
 from .cros import evaluate_shape, find_shape, read_catalog
 from .dxf2strap import Options as ConvertOptions
-from .dxf2strap import _scale_factor, suggest_roles
+from .dxf2strap import _scale_factor, analyse, build_model, suggest_roles
 from .dxf2strap import convert as convert_drawing
 from .dxfgeom import read_drawing
 from .geoin import read_geoin
@@ -1273,7 +1273,9 @@ def autostrap_read_drawing(path: str) -> dict:
     "lines across a wall plus text on the wall layer ('80/240' height 240, '+105' sill, "
     "default 100, text units). column_offsets (space models) writes OFFS so off-centre "
     "columns keep their true axis. beam_piece_length splits beams so results exist "
-    "along spans. The "
+    "along spans. floor_drawings_json (space models): one drawing per floor, "
+    "[{z, path}] - each level's beams and slabs come from its drawing, the columns and "
+    "walls under a level from that level's drawing; levels not listed use 'path'. The "
     "report includes 'beamd': continuous beams, spans and end supports by the "
     "AutoSTRAP->BEAMD rules. Writes geom_in.dat (+ loads_in.dat, beamd_lines.json) "
     "to model_dir; run with strap_render_run_file + strap_run, or apply to an existing "
@@ -1295,7 +1297,8 @@ def autostrap_convert(path: str, roles_json: str, model: str = "plane",
                       flanged_beams: bool = False, flange_max: float = 1.5,
                       flange_thickness: float | None = None, force_unit: str = "KN",
                       column_offsets: bool = False, beam_piece_length: float | None = None,
-                      self_weight: bool = False, model_dir: str | None = None, preview_lines: int = 40) -> dict:
+                      self_weight: bool = False, floor_drawings_json: str | None = None,
+                      model_dir: str | None = None, preview_lines: int = 40) -> dict:
     try:
         opts = ConvertOptions(
             roles=json.loads(roles_json), units=units, drawing_scale=drawing_scale,
@@ -1312,9 +1315,27 @@ def autostrap_convert(path: str, roles_json: str, model: str = "plane",
             flange_thickness=flange_thickness, force_unit=force_unit,
             column_offsets=column_offsets, beam_piece_length=beam_piece_length,
             self_weight=self_weight)
-        dwg = read_drawing(licence.guard_path(path))
-        result = convert_drawing(dwg, opts)
-    except (OSError, RuntimeError, ValueError, TypeError, licence.ProtectedFileError) as exc:
+        floors = json.loads(floor_drawings_json) if floor_drawings_json else []
+        if floors:
+            if model != "space":
+                raise ValueError("floor_drawings_json needs model='space'")
+            by_z = {float(f["z"]): str(f["path"]) for f in floors}
+            unknown = sorted(set(by_z) - set(opts.levels))
+            if unknown:
+                raise ValueError(f"floor_drawings_json levels {unknown} are not in levels_json")
+            opts.validate()
+            plans: dict = {}
+            for z in opts.levels:
+                src = by_z.get(z, path)
+                if src not in plans:
+                    plans[src] = analyse(read_drawing(licence.guard_path(src)), opts)
+            result = build_model({z: plans[by_z.get(z, path)] for z in opts.levels}, opts)
+            result.report["floor_drawings"] = {f"{z:g}": by_z.get(z, path) for z in opts.levels}
+        else:
+            dwg = read_drawing(licence.guard_path(path))
+            result = convert_drawing(dwg, opts)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError,
+            licence.ProtectedFileError) as exc:
         return {"ok": False, "error": str(exc)}
     out = {"ok": True, "report": result.report,
            "preview": result.geometry.splitlines()[:preview_lines]}
