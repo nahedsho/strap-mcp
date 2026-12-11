@@ -256,7 +256,12 @@ def full_model_template() -> ReportTemplate:
     r.line("BEAM RESULTS")
     r.loop("BRESULTS", [
         "#LOOP BYLOAD",
-        "#BEAM_NO , #LOAD_NO , #BRES_AX , #BRES_V2 , #BRES_V3 , #BRES_MT , #BRES_M2 , #BRES_M3",
+        # stbatch.chm example: inside BYLOAD the plain names are the forces at JA,
+        # the B-suffixed ones at JB - one line per beam end.
+        "#BEAM_NO , #LOAD_NO , #BEAM_JA , #BRES_AX , #BRES_V2 , #BRES_V3 , #BRES_MT , #BRES_M2 , "
+        "#BRES_M3",
+        "#BEAM_NO , #LOAD_NO , #BEAM_JB , #BRES_AXB , #BRES_V2B , #BRES_V3B , #BRES_MTB , "
+        "#BRES_M2B , #BRES_M3B",
         "#ENDLOOP",
     ], needs=["FORCES"])
     r.line("#ENDIF")
