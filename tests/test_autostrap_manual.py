@@ -155,8 +155,10 @@ def test_skew_plan_is_reported_not_guessed():
     d = bay_frame()
     beam(d, (0, 0), (6, 5))
     m = convert(d, Options(roles=ROLES, slab_thickness=0.2))
-    assert m.report["slab_elements"] == 0
-    assert any("not parallel or perpendicular" in w for w in m.report["warnings"])
+    xy, _, qs = quads(m.geometry)
+    assert m.report["slab_elements"] == 30                       # only the bay it doesn't cross
+    assert all(min(xy[n][0] for n in q[1:]) >= 6.0 for q in qs)
+    assert any("not parallel/perpendicular" in w for w in m.report["warnings"])
     rot = Drawing(source="t", backend="t", insunits=6)       # whole plan at 30 deg
     c, s = math.cos(math.radians(30)), math.sin(math.radians(30))
     R = lambda p: (p[0] * c - p[1] * s, p[0] * s + p[1] * c)
@@ -311,3 +313,166 @@ def test_flanged_beams_from_three_and_four_lines():
     assert sorted(f["shape"] for f in m.report["flanged_beams"]) == ["L", "T"]
     plain = convert(d, Options(roles=ROLES, beam_depth=0.6))
     assert "COMP  T" not in plain.geometry and not plain.report["flanged_beams"]
+
+
+# --- wall openings (AutoSTRAP 2019 manual, Walls) ------------------------------------
+class _T:
+    def __init__(self, text, at, layer="W"):
+        self.text, self.at, self.layer, self.height, self.angle_deg = text, at, layer, 0.1, 0.0
+
+
+def wall_with_door(broken: bool) -> Drawing:
+    """Wall 0.2 thick along x=12 (y 0..5); a 1.0 m opening y 2..3; text 100/210, +0."""
+    d = bay_frame()
+    if broken:                                  # face lines stop at the jambs
+        for y0, y1 in ((0, 2), (3, 5)):
+            beam(d, (12, y0), (12, y1), w=0.2, layer="W")
+    else:                                       # face lines run through (window style)
+        beam(d, (12, 0), (12, 5), w=0.2, layer="W")
+    for y in (2, 3):                            # the two lines across the wall
+        d.add_segment("W", (11.9, y), (12.1, y))
+    d.texts += [_T("100/210", (12.3, 2.5)), _T("+0", (12.3, 2.3))]
+    return d
+
+
+@pytest.mark.parametrize("broken", [True, False])
+def test_wall_opening_space_model(broken):
+    roles = dict(ROLES)
+    m = convert(wall_with_door(broken), Options(roles=roles, model="space", levels=[3.0],
+                                                wall_element_size=1.0))
+    ops = m.report["wall_openings"]
+    assert len(ops) == 1
+    assert not any("opening" in w for w in m.report["warnings"])      # found once, with text
+    o = ops[0]
+    assert o["width"] == pytest.approx(1.0) and o["height"] == pytest.approx(2.1)
+    assert o["sill"] == 0.0 and o["text"] == "100/210"
+    # no wall element inside the opening: walls cover 5 m x 3 m minus 1.0 x 2.1
+    lines = m.geometry.splitlines()
+    xyz = {}
+    for ln in lines[lines.index("/ JOINT COORDINATES") + 1:]:
+        if ln.startswith("/"):
+            break
+        t = ln.split()
+        xyz[int(t[0])] = tuple(map(float, t[1:4]))
+    inc = parse_geoin(m.geometry).lines_for("MEMBER INCIDENCES")
+    quads = [list(map(int, ln.split()[1:5])) for ln in inc[inc.index("QUAD") + 1:]]
+    area = 0.0
+    for q in quads:
+        (x0, y0, z0), (_, y1, _), (_, _, z1) = xyz[q[0]], xyz[q[1]], xyz[q[2]]
+        area += abs(y1 - y0) * abs(z1 - z0)
+        yc, zc = (y0 + y1) / 2, (z0 + z1) / 2
+        assert not (2 < yc < 3 and 0 < zc < 2.1)
+    assert area == pytest.approx(15.0 - 2.1)
+
+
+def test_wall_opening_removes_plane_supports_and_needs_height_text():
+    d = wall_with_door(broken=False)
+    m = convert(d, Options(roles=ROLES, slab_thickness=0.2, slab_element_size=0.5))
+    xy, _, _ = quads(m.geometry)
+    restr = [ln for ln in m.geometry.splitlines() if ln.startswith("X1")]
+    sup = set()
+    for ln in restr:
+        t = ln.split()[3:]
+        i = 0
+        while i < len(t):
+            if i + 2 < len(t) and t[i + 1] == "TO":
+                sup |= set(range(int(t[i]), int(t[i + 2]) + 1)); i += 3
+            else:
+                sup.add(int(t[i])); i += 1
+    on_wall = {n for n, p in xy.items() if p[0] == 12.0}
+    inside = {n for n in on_wall if 2.0 < xy[n][1] < 3.0}
+    assert inside and not (inside & sup)                    # no support under the opening
+    assert (on_wall - inside) <= sup
+    d.texts = []
+    m = convert(d, Options(roles=ROLES, slab_thickness=0.2))
+    assert m.report["wall_openings"] == []
+    assert any("without a height text" in w for w in m.report["warnings"])
+
+
+def test_wall_pieces_drawn_in_opposite_directions_still_merge():
+    from strap_mcp.dxf2strap import Member, detect_wall_openings
+    w1 = Member("wall", (12, 2), (12, 0), 0.2)          # pointing down
+    w2 = Member("wall", (12, 3), (12, 5), 0.2)          # pointing up
+    jambs = [((11.9, 2), (12.1, 2)), ((11.9, 3), (12.1, 3))]
+    warn = []
+    out = detect_wall_openings([w1, w2], jambs, [((12.3, 2.5), "100/210")], 0.01, 0.01, warn)
+    walls = [m for m in out if m.kind == "wall"]
+    assert len(walls) == 1 and walls[0].length == pytest.approx(5.0)
+    o = walls[0].openings[0]
+    assert math.dist(o["a"], o["b"]) == pytest.approx(1.0) and o["sill"] == pytest.approx(1.0)
+
+
+def test_space_column_offsets_written_as_strap_offs():
+    d = Drawing(source="t", backend="t", insunits=6)
+    beam(d, (0, 0), (6, 0), w=0.3)
+    beam(d, (0, 5), (6, 5), w=0.3)
+    beam(d, (0, 0), (0, 5), w=0.3)
+    beam(d, (6, 0), (6, 5), w=0.3)
+    box(d, 0, 0)
+    box(d, 6, 0)
+    box(d, 0, 5)
+    box(d, 6, 5)
+    box(d, 3, 0.1, 0.4)                       # mid-span column 0.1 m off the beam line y = 0
+    m = convert(d, Options(roles=ROLES, model="space", levels=[3.0], column_offsets=True))
+    lines = [" ".join(ln.split()) for ln in m.geometry.splitlines()]
+    assert "OFFS 1 GLO AX2 0.1 BX2 0.1" in lines
+    offs_groups = [ln for ln in lines if ln.startswith("OFFS 1 ") and "GLO" not in ln]
+    assert len(offs_groups) == 1 and len(offs_groups[0].split()) == 3     # one column
+    plain = convert(d, Options(roles=ROLES, model="space", levels=[3.0]))
+    assert "OFFS" not in plain.geometry
+    assert any("column_offsets=true" in s for s in plain.report["not_generated"])
+
+
+def test_curved_beam_becomes_one_chain_of_straight_beams():
+    from strap_mcp.dxfgeom import arc_points
+    d = Drawing(source="t", backend="t", insunits=6)
+    for r in (5.0, 5.3):
+        d.add_path("B", arc_points((0, 0), r, 0, 90), closed=False)
+    m = convert(d, Options(roles=ROLES))
+    assert m.report["beam_members"] == 6                      # 15-degree pieces
+    bd = m.report["beamd"]["beams"]
+    assert len(bd) == 1                                      # one continuous beam (< 30 deg)
+    assert bd[0]["length_m"] == pytest.approx(2 * 5.15 * 6 * math.sin(math.radians(7.5)), abs=0.05)
+    xy, beams, _ = quads(m.geometry)
+    used = [n for b in beams for n in b[1:]]
+    assert len(set(used)) == 7                               # pieces share their joints
+
+
+def _beam_dist_total(m):
+    """Total of the uniform DIST beam loads in the DEAD case, from the geometry."""
+    xy, beams, _ = quads(m.geometry)
+    length = {b[0]: math.dist(xy[b[1]], xy[b[2]]) for b in beams}
+    total = 0.0
+    for ln in m.loads.split("/ END")[0].splitlines():
+        t = ln.split()
+        if t[:3] == ["DIST", "GLOB", "FX3"] and "XP" not in t:
+            ids = []
+            rest = t[t.index("B") + 1:]
+            i = 0
+            while i < len(rest):
+                if i + 2 < len(rest) and rest[i + 1] == "TO":
+                    ids += range(int(rest[i]), int(rest[i + 2]) + 1); i += 3
+                else:
+                    ids.append(int(rest[i])); i += 1
+            total += -float(t[3]) * sum(length[b] for b in ids)
+    return total
+
+
+@pytest.mark.parametrize("direction, per_edge", [("beams_x", 15.0), ("beams_y", 12.5)])
+def test_one_way_slab_loads_half_to_each_end(direction, per_edge):
+    m = convert(bay_frame(), Options(roles=ROLES, slab_dead=5, slab_load_to=direction))
+    assert _beam_dist_total(m) == pytest.approx(5 * 60)          # all of the slab load
+    assert {f"{-float(ln.split()[3]):g}" for ln in m.loads.splitlines()
+            if ln.startswith("DIST")} == {f"{per_edge:g}"}       # q * span / 2
+    assert "GLOBAL LOADS" not in m.loads
+
+
+def test_self_weight_and_slab_loads_on_every_floor():
+    m = convert(bay_frame(), Options(roles=ROLES, model="space", levels=[3, 6], slab_dead=5,
+                                     slab_load_to="beams", self_weight=True,
+                                     slab_thickness=0.2))
+    lines = [" ".join(ln.split()) for ln in m.loads.splitlines()]
+    assert any(ln.startswith("SELF X3 -1 B ") for ln in lines)
+    assert any(ln.startswith("SELF X3 -1 E ") for ln in lines)
+    assert "GLOB X3 LEVEL 3" in lines and "GLOB X3 LEVEL 6" in lines
+    assert sum(ln.startswith("DIST -5 COORD") for ln in lines) == 4     # 2 bays x 2 floors

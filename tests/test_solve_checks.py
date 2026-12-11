@@ -77,3 +77,15 @@ def test_helper_left_running_by_stbatch_is_not_strap_open(monkeypatch):
     monkeypatch.setattr(psutil, "process_iter",
                         lambda attrs: [P(11, "autolog.exe"), P(12, "STRAP.exe")])
     assert [r["name"] for r in running_strap_programs(folder)] == ["STRAP.exe"]
+
+
+def test_large_model_note_uses_strap_ini_nodesnoask(home):
+    inst = home / "inst"
+    inst.mkdir()
+    (inst / "STRAP.INI").write_text("[MISC]\nx=1\n[SOLVER]\nNodesNoAsk=3\nSubNoAsk=3\n")
+    (home / "GEOIN001.DAT").write_text("IGNORE\n/ JOINT COORDINATES\n1 0 0 0\n2 1 0 0\n"
+                                       "3 2 0 0\n4 3 0 0\n")
+    problems, actions = solve_checks("1", True, home, inst)
+    assert problems == [] and "NodesNoAsk=3" in actions[0] and "about 4 nodes" in actions[0]
+    (inst / "STRAP.INI").write_text("[SOLVER]\nNodesNoAsk=3000\n")
+    assert solve_checks("1", True, home, inst) == ([], [])

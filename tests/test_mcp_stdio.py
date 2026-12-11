@@ -45,7 +45,7 @@ def test_stdio_roundtrip():
         import shutil
         shutil.rmtree(folder, ignore_errors=True)
     assert out["server"] == "strap-mcp"
-    assert len(out["tools"]) == 31
+    assert len(out["tools"]) == 35
     assert "atir_confirm_licence" not in out["tools"]
     for name in ("autostrap_convert", "strap_export",
                  "cros_section_properties"):

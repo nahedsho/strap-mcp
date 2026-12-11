@@ -22,6 +22,7 @@ import io
 import os
 import re
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -281,7 +282,46 @@ def solve_checks(model: str, solve: bool, home: Path, strap_dir: Path | None,
                                 "then offers 'Resume solution' and waits for an answer "
                                 "(manual 5, Setup 'Backup time'). Solve once in STRAP, or "
                                 "call again with clear_solver_backup=true to rename it.")
+        note = large_model_note(home, n, strap_dir)
+        if note:
+            actions.append(note)
     return problems, actions
+
+
+def nodes_no_ask(strap_dir: Path | None) -> int:
+    """STRAP.INI [SOLVER] NodesNoAsk (default 3000): above this many nodes the
+    solver asks a question before it solves (read as plain text, setup only)."""
+    if strap_dir is not None:
+        ini = Path(strap_dir) / "STRAP.INI"
+        try:
+            section = None
+            for line in ini.read_text(errors="replace").splitlines():
+                t = line.strip()
+                if t.startswith("["):
+                    section = t.strip("[]").upper()
+                elif section == "SOLVER" and t.upper().startswith("NODESNOASK="):
+                    return int(float(t.split("=", 1)[1]))
+        except (OSError, ValueError):
+            pass
+    return 3000
+
+
+def large_model_note(home: Path, model: int, strap_dir: Path | None) -> str | None:
+    """A note when the model has more nodes than NodesNoAsk (counted from its GEOIN)."""
+    geoin = home / f"GEOIN{model:03d}.DAT"
+    if not geoin.is_file():
+        return None
+    from .geoin import expand_joints, read_geoin
+    try:
+        nodes, _ = expand_joints(read_geoin(geoin))
+    except Exception:
+        return None
+    limit = nodes_no_ask(strap_dir)
+    if len(nodes) > limit:
+        return (f"note: about {len(nodes)} nodes, more than STRAP.INI [SOLVER] NodesNoAsk="
+                f"{limit}: the solver asks a question before solving such models and a batch "
+                "solve then waits. Solve this model in STRAP.")
+    return None
 
 
 def split_solve_and_reports(text: str) -> tuple[str, str | None]:
@@ -435,6 +475,7 @@ def run_stbatch(
     msgbox_grace_s: float = 5.0,
     shot_every_s: float = 10.0,
     max_shots: int = 20,
+    console: bool = False,
 ) -> RunResult:
     """Run ``stbatch <run_file>`` and decide when the job is over.
 
@@ -460,7 +501,9 @@ def run_stbatch(
     Only processes that did not exist before this run are ever ended.
     ``launch_dir`` is the working folder of STBatch (default: the model
     folder); the STRAP folder is put first on PATH as when STBatch is typed at
-    a command prompt.
+    a command prompt. ``console=True`` starts it the way STBatch's help says
+    ("display the MS-DOS prompt, type stbatch run_file"): through cmd.exe in a
+    console window of its own, instead of detached with no console.
     """
     directory = cwd or run_file.parent
     plan = parse_run_file(run_file.read_text(errors="replace"))
@@ -479,11 +522,18 @@ def run_stbatch(
     before_pids = set(list_processes(watch))
     env = dict(os.environ)
     env["PATH"] = str(Path(str(exe)).parent) + os.pathsep + env.get("PATH", "")
-    # Detached from the MCP server's stdio (stdin is the MCP protocol pipe).
-    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    proc = subprocess.Popen([str(exe), str(run_file)], cwd=str(launch_dir or directory), env=env,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, creationflags=flags)
+    if console and sys.platform == "win32":
+        # A console of its own (never the MCP server's stdio, which is the protocol pipe).
+        comspec = os.environ.get("COMSPEC", "cmd.exe")
+        proc = subprocess.Popen([comspec, "/c", str(exe), str(run_file)],
+                                cwd=str(launch_dir or directory), env=env,
+                                creationflags=subprocess.CREATE_NEW_CONSOLE)
+    else:
+        # Detached from the MCP server's stdio (stdin is the MCP protocol pipe).
+        flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        proc = subprocess.Popen([str(exe), str(run_file)], cwd=str(launch_dir or directory),
+                                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, creationflags=flags)
     deadline = t0 + timeout_s
     status = "completed"
     last_change = time.monotonic()

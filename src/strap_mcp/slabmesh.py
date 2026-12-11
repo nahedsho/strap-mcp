@@ -134,9 +134,32 @@ def _refine(reps: list[float], size: float) -> list[float]:
     return out
 
 
+def _crosses(p: Point, q: Point, x0: float, y0: float, x1: float, y1: float) -> bool:
+    """Segment p-q passes through the inside of the box (Liang-Barsky)."""
+    eps = 1e-9
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    t0, t1 = 0.0, 1.0
+    for pk, qk in ((-dx, p[0] - x0 - eps), (dx, x1 - p[0] - eps),
+                   (-dy, p[1] - y0 - eps), (dy, y1 - p[1] - eps)):
+        if abs(pk) < 1e-15:
+            if qk < 0:
+                return False
+            continue
+        r = qk / pk
+        if pk < 0:
+            t0 = max(t0, r)
+        else:
+            t1 = min(t1, r)
+        if t0 > t1:
+            return False
+    return t1 - t0 > 1e-9
+
+
 def mesh_spaces(grid: Grid, members: list[Line], contours: list[Line],
-                size: float, min_size: float) -> Mesh:
-    """Mesh every space. ``members``/``contours`` must already be snapped to the grid."""
+                size: float, min_size: float, skew: list[Line] = ()) -> Mesh:
+    """Mesh every space. ``members``/``contours`` must already be snapped to the
+    grid. Spaces that a ``skew`` line (not parallel/perpendicular to the mesh)
+    passes through are left without elements; all other spaces are meshed."""
     fr = grid.frame
     xs, ys = _refine(grid.xs, size), _refine(grid.ys, size)
     nx, ny = len(xs) - 1, len(ys) - 1
@@ -204,6 +227,19 @@ def mesh_spaces(grid: Grid, members: list[Line], contours: list[Line],
                         todo.append((ni, nj))
     for r in info:
         r["next"] = {-1 if c is None else region[c[0]][c[1]] for c in r["next"]}
+    skew_regions: set[int] = set()
+    for a, b in skew:
+        p, q = fr.local(a), fr.local(b)
+        lo_x, hi_x = sorted((p[0], q[0]))
+        lo_y, hi_y = sorted((p[1], q[1]))
+        for i in range(nx):
+            if xs[i + 1] < lo_x or xs[i] > hi_x:
+                continue
+            for j in range(ny):
+                if ys[j + 1] < lo_y or ys[j] > hi_y:
+                    continue
+                if _crosses(p, q, xs[i], ys[j], xs[i + 1], ys[j + 1]):
+                    skew_regions.add(region[i][j])
 
     status: dict[int, str] = {-1: "out"}
     for k, r in enumerate(info):
@@ -231,10 +267,14 @@ def mesh_spaces(grid: Grid, members: list[Line], contours: list[Line],
 
     cells, nodes, seen, areas = [], [], set(), []
     spaces = openings = skipped = small = 0
+    skew_skipped = 0
     for k, r in enumerate(info):
         if status[k] == "opening":
             openings += 1
         if status[k] != "slab":
+            continue
+        if k in skew_regions:
+            skew_skipped += 1
             continue
         i_lo = min(i for i, _ in r["cells"])
         i_hi = max(i for i, _ in r["cells"]) + 1
@@ -258,6 +298,10 @@ def mesh_spaces(grid: Grid, members: list[Line], contours: list[Line],
                     seen.add(key)
                     nodes.append(p)
     warnings = []
+    if skew_skipped:
+        warnings.append(f"{skew_skipped} space(s) crossed or bounded by lines that are not "
+                        "parallel/perpendicular to the mesh direction were not meshed; set "
+                        "slab_mesh_angle for them or create those slabs in STRAP")
     if skipped:
         warnings.append(f"{skipped} space(s) smaller than the minimum element size "
                         f"({min_size} m) were not meshed (manual: such spaces are not created)")

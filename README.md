@@ -193,7 +193,7 @@ Seen in the same run:
 - STBatch leaves `autolog.exe` running and a `LOCKnnn.DAT` in the model folder;
   neither means STRAP is open, and the MCP no longer treats them that way.
 
-## Tools (31)
+## Tools (35)
 
 **Session** — `strap_health`
 
@@ -209,6 +209,21 @@ Seen in the same run:
   MCP window as the parent that stays open for the whole solution (on a real
   install the batch solve stopped once STBatch, the parent, had exited); records
   the messages the solver sends to its parent
+- `strap_solve_diagnose` — one call that tries every documented way to solve a
+  built model (STBatch detached; STBatch in a console of its own, as the STBatch
+  help says it is run; the same from the STRAP folder with `MODEL n DIR`; the
+  hosted solver) and stops at the first that writes results; returns where each
+  one stopped. Set `STRAP_MCP_CONSOLE=1` if the console variant works
+- `strap_read_results` — results of a model solved in STRAP, with one `REPORT`
+  run: reactions (and their sums per load case), beam end forces at JA and JB,
+  deflections, optionally slab moments; load combinations computed here by
+  superposition (STRAP applies zero load to combinations from an ASCII loads
+  file), a beam-force envelope, and the text to paste in STRAP's
+  "Define/revise combinations"
+- `strap_combine_results` — the same combinations on a saved results file, no STRAP
+- `strap_design_tables` — for BEAMD / ColW / Found: reactions per column (support
+  node) per case and combination, beam end forces placed along each continuous
+  BEAMD beam; writes `columns_reactions.csv` and `beam_forces.csv`
 - `strap_stop_job` — end the STRAP processes this MCP's job started (only on
   request, e.g. after `stalled`; never automatic, never other processes)
 - `strap_list_models` — model numbers and their files
@@ -242,9 +257,18 @@ Seen in the same run:
   beams (what BEAMD needs); `point_loads_json` (point beam loads or joint
   loads). `flanged_beams=true`: a 3rd/4th parallel line makes an L/T section
   (`COMP L|T H2 <flange width> H3 <depth> T1 <web> T2 <flange thickness>`).
+  One-way slabs: `slab_load_to="beams_x"`/`"beams_y"` (strips, 50% to each end
+  beam). `self_weight=true` adds `SELF X3 -1` to DEAD. `force_unit="TON"` writes
+  the model in M/Ton as STRAP itself does (`/ Units M Ton`).
+  Wall openings: the two lines across a wall plus `80/240` (height) and `+105`
+  (sill, default 100) on the wall layer; walls drawn broken at the opening or
+  continuous both work. Curved beams become a chain of straight beams.
+  `column_offsets=true` (space) writes `OFFS` so off-centre columns keep their
+  axis. `beam_piece_length` splits beams so results exist along spans.
   The report's `beamd` part (also `beamd_lines.json`)
-  lists continuous beams (spans meeting at < 30°), spans, sections and end
-  supports by the manual's BEAMD transfer rules
+  lists continuous beams (spans meeting at < 30°), spans, sections, end
+  supports by the manual's BEAMD transfer rules, their STRAP member numbers per
+  level and each column's support node
 - `autostrap_inspect_dxf`, `autostrap_check_dxf`, `autostrap_status`
 
 **CroSec & steel tables**
@@ -270,19 +294,31 @@ Seen in the same run:
 2. `autostrap_convert(path, roles_json, slab_thickness=0.2, slab_dead=2,
    slab_live=3)` (plane GRID) or `model="space", levels_json="[3, 6]"` → `geom_in.dat`, `loads_in.dat` and a report of
    what was detected (and what was not).
-3. `strap_render_run_file(model="NEW", title="…", geom="geom_in.dat",
-   loads="loads_in.dat", solve=True, reports=…)` and `strap_run`.
+3. Build: `strap_run` with `MODEL NEW <title>` / `GEOM geom_in.dat` /
+   `LOADS loads_in.dat` / `END`.
+4. Solve: `strap_solve_diagnose` once per installation; if no variant solves,
+   solve in STRAP (main menu: select the models, Solve - several models in series).
+5. Results: `strap_read_results` (with your combinations), then
+   `strap_design_tables` for BEAMD / ColW / Found.
 
 ## Limits (honest)
 
 - Solving and exporting go through STBatch; ColW, Found and BeamD **design
   runs** have no documented headless trigger. Their settings are editable here;
   their project files (`.CLM`, BeamD, Found) are not decoded yet.
+- Batch solving: on the laptop tested so far, STBatch `SOLVE` and the hosted
+  solver stop before the results; `strap_solve_diagnose` tries the remaining
+  documented variants. Otherwise solve in STRAP and read results with the MCP.
 - `autostrap_convert` meshes slabs only where beams, walls and contours are
-  parallel/perpendicular to the mesh direction (`slab_mesh_angle`); it does not
-  model wall openings or rigid offsets (OFFS), and
-  depends on drawings that keep element types on separate layers. BEAMD's own
-  files are binary: the `beamd` lines are data to enter/check in BEAMD.
+  parallel/perpendicular to the mesh direction (`slab_mesh_angle`); all floors
+  of a space model use the same drawing (one drawing per floor is not done
+  yet); I, T and L shaped columns get direct properties (A, I2, I3), not STRAP's
+  computed sections; it depends on drawings that keep element types on separate
+  layers. BEAMD's own files are binary: the `beamd` lines are data to
+  enter/check in BEAMD.
+- Lines not yet run on STRAP: `SELF X3 -1`, `#SET UNITS` in reports, beam-force
+  and element-result report loops, `OFFS` with several components, the console
+  launch.
 - Binary model/result files are not decoded (readers are held back pending a
   licence-terms review).
 - STRAP design parameters (`POSTPnnn.DAT`) are not decoded.

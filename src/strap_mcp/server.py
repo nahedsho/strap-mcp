@@ -66,6 +66,18 @@ from .loads import (
 from .modelfiles import apply_to_model
 from .report import ReportTemplate, full_model_template
 from .results import parse_report
+from .solvediag import diagnose_solve
+from .strapresults import (
+    BEAM_FIELDS,
+    combine,
+    design_tables,
+    envelope,
+    parse_combinations,
+    parse_results,
+    reaction_sums,
+    results_template,
+    strap_paste_text,
+)
 from .solvehost import find_solver, solve_hosted
 from .stbatch import (
     ReportSpec,
@@ -502,6 +514,121 @@ def strap_run(run_file_text: str, model_dir: str | None = None, wait_s: float = 
                                              "actions": prepared["actions"]}, wait_s)
 
 
+def _results_payload(csv_path: Path, combos: list[dict]) -> dict:
+    r = parse_results(csv_path.read_text(errors="replace"), _cfg().delimiter)
+    out: dict = {
+        "load_cases": r.loads,
+        "rows_are": "STRAP combinations" if r.by_combination else "load cases",
+        "combinations_in_strap": r.combinations,
+        "reaction_sums": reaction_sums(r),
+        "counts": {"reaction_rows": len(r.reactions), "beam_rows": len(r.beam_ends),
+                   "deflection_rows": len(r.deflections), "element_rows": len(r.elements),
+                   "unparsed_rows": r.skipped_rows},
+        "output_file": str(csv_path),
+    }
+    if combos:
+        combined = combine(r, combos)
+        out["combinations"] = {k: {kk: v[kk] for kk in ("factors", "reaction_sum")}
+                               for k, v in combined.items()}
+        out["envelope"] = envelope(combined)
+        out["strap_paste_text"] = strap_paste_text(combos)
+        out["note"] = ("combinations computed here by superposition of the load cases "
+                       "(linear models only); paste strap_paste_text in STRAP Results to "
+                       "have STRAP show the same combinations")
+    return out
+
+
+@server.tool(description=(
+    "Read the results of a model solved in STRAP (RESLTnnn.DAT present) with one "
+    "STBatch REPORT run (no solve): reactions and their sums per load case, beam end "
+    "forces (JA and JB), node deflections, optionally slab element moments. "
+    "combinations_json: [{name, factors: {case: factor}}] or STRAP lines like "
+    "'1 1.4 2 1.6' - computed here by superposition (STRAP ignores combinations in an "
+    "ASCII loads file), with a beam-force envelope and the text to paste in STRAP "
+    "Results. length_unit/weight_unit (e.g. M, KN) set the report units "
+    "(#SET UNITS). Background job; STRAP must be closed."
+))
+@_friendly
+def strap_read_results(model: int = 1, model_dir: str | None = None,
+                       combinations_json: JsonList = None, beams: bool = True,
+                       deflections: bool = True, elements: bool = False,
+                       length_unit: str | None = None, weight_unit: str | None = None,
+                       wait_s: float = 45) -> dict:
+    directory = _resolve_dir(model_dir)
+    combos = parse_combinations(_as_list(combinations_json, "combinations_json"))
+    if not (directory / f"RESLT{model:03d}.DAT").is_file() and not _cfg().dry_run:
+        return {"ok": False, "error": f"model {model} has no results (RESLT{model:03d}.DAT) in "
+                                      f"{directory}: solve it in STRAP first"}
+    rpt = _workspace(directory) / "mcp_results.rpt"
+    rpt.write_text(results_template(beams, deflections, elements, length_unit, weight_unit),
+                   encoding="ascii", newline="\r\n")
+    out_name = f"mcp_results_{model:03d}.csv"
+    prepared = _prepare_run(f"MODEL {model}\nREPORT {rpt.name} {out_name}\nEND\n", model_dir)
+    if "run_path" not in prepared:
+        return prepared
+
+    def work() -> dict:
+        run = _run_now(prepared["run_path"], prepared["directory"])
+        csv_path = prepared["directory"] / out_name
+        if not csv_path.is_file():
+            return {**run, "ok": False, "error": "the report run wrote no output file"}
+        return {**run, **_results_payload(csv_path, combos)}
+
+    return jobs.launch("strap_read_results", work, wait_s)
+
+
+@server.tool(description=(
+    "Parse a results file written earlier by strap_read_results (or any report made "
+    "with its template) and combine load cases - no STRAP needed. Same "
+    "combinations_json as strap_read_results."
+))
+@_friendly
+def strap_combine_results(output_file: str, combinations_json: JsonList = None) -> dict:
+    path = licence.guard_path(Path(output_file))
+    if not path.is_file():
+        return {"ok": False, "error": f"{path} not found"}
+    return {"ok": True, **_results_payload(path, parse_combinations(
+        _as_list(combinations_json, "combinations_json")))}
+
+
+@server.tool(description=(
+    "Tables for BEAMD / ColW / Found from a results file (strap_read_results) and the "
+    "beamd_lines.json written by autostrap_convert: reactions per column (support "
+    "node) per load case and combination, and beam end forces placed along each "
+    "continuous BEAMD beam with min/max M2, M3 and max |V|. combinations_json as in "
+    "strap_read_results. Writes columns_reactions.csv and beam_forces.csv next to the "
+    "results file. No STRAP needed."
+))
+@_friendly
+def strap_design_tables(results_file: str, beamd_file: str,
+                        combinations_json: JsonList = None) -> dict:
+    res_path, bd_path = licence.guard_path(Path(results_file)), licence.guard_path(Path(beamd_file))
+    for f in (res_path, bd_path):
+        if not f.is_file():
+            return {"ok": False, "error": f"{f} not found"}
+    r = parse_results(res_path.read_text(errors="replace"), _cfg().delimiter)
+    combos = parse_combinations(_as_list(combinations_json, "combinations_json"))
+    tables = design_tables(r, json.loads(bd_path.read_text(encoding="utf-8")), combos)
+    if _cfg().read_only:
+        return {"ok": True, **tables, "note": "read_only mode: CSV files not written"}
+    folder = res_path.parent
+    col_lines = ["column,node,load,R1,R2,R3,R4,R5,R6"]
+    for c in tables["columns"]:
+        for label, vals in c["reactions"].items():
+            col_lines.append(",".join([c["name"], str(c["node"]), f'"{label}"'] + [f"{v:g}" for v in vals]))
+    beam_lines = ["beam,level,load,member,end,at_m,AX,V2,V3,MT,M2,M3"]
+    for b in tables["beams"]:
+        for label, res in b["results"].items():
+            for pt in res["points"]:
+                beam_lines.append(",".join([b["name"], b["level"], f'"{label}"', str(pt["member"]),
+                                            pt["end"], f'{pt["at_m"]:g}']
+                                           + [f'{pt[k]:g}' for k in BEAM_FIELDS]))
+    (folder / "columns_reactions.csv").write_text("\n".join(col_lines) + "\n", encoding="utf-8")
+    (folder / "beam_forces.csv").write_text("\n".join(beam_lines) + "\n", encoding="utf-8")
+    return {"ok": True, **tables, "files": [str(folder / "columns_reactions.csv"),
+                                            str(folder / "beam_forces.csv")]}
+
+
 def _prepare_run(run_file_text: str, model_dir: str | None,
                  clear_solver_backup: bool = False) -> dict:
     """Gates + run file. Returns {run_path, directory} or the refusal / dry-run dict."""
@@ -649,6 +776,41 @@ def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: flo
         return out
 
     return jobs.launch("strap_solve_hosted", work, wait_s)
+
+
+@server.tool(description=(
+    "Find out how this STRAP install solves in batch: tries, one after another on a "
+    "built model, (1) STBatch detached, (2) STBatch in a console of its own (the STBatch "
+    "help says it runs from the command line), (3) the same from the STRAP program "
+    "folder with MODEL n DIR, (4) the hosted solver; stops at the first that writes "
+    "RESLTnnn.DAT. Renames an interrupted-solution backup between attempts. Returns "
+    "every attempt (status, where it stopped, windows, process parents, solver "
+    "messages) and advice. Background job; STRAP must be closed."
+))
+def strap_solve_diagnose(model: int = 1, model_dir: str | None = None,
+                         wait_s: float = 45) -> dict:
+    cfg = _cfg()
+    directory = _resolve_dir(model_dir)
+    refusal = _executor_gate(cfg)
+    if refusal:
+        return refusal
+    if cfg.dry_run:
+        return {"ok": False, "dry_run": True, "note": "dry_run enabled; nothing was started."}
+    busy = jobs.active()
+    if busy:
+        return {"ok": False, "status": "busy", "job_id": busy.id,
+                "error": f"job {busy.id} is still running; check it with strap_job_status"}
+    solver = find_solver(cfg.stbatch_exe.parent)
+
+    def work() -> dict:
+        out = diagnose_solve(model, directory, cfg.stbatch_exe, cfg.strap_dir, solver,
+                             idle_s=cfg.idle_s, end_processes=cfg.end_processes,
+                             capture=cfg.capture)
+        out["ok"] = out["solved_by"] is not None
+        out["status"] = "completed" if out["ok"] else "not_solved"
+        return out
+
+    return jobs.launch("strap_solve_diagnose", work, wait_s)
 
 
 @server.tool(description=(
@@ -1097,13 +1259,21 @@ def autostrap_read_drawing(path: str) -> dict:
     "drawing_scale=N for sheets drawn at 1:N. slab_thickness (m) meshes every 'space' "
     "(area enclosed by beams, walls, contours; openings = areas enclosed by contour "
     "lines inside a slab) with slab_element_size elements; slab_dead/slab_live are "
-    "loads (kN/m2): slab_load_to='elements' (pressure on the slab elements) or "
-    "'beams' (STRAP's own global area loads with BEAM: STRAP distributes them to the "
-    "surrounding beams - needed for BEAMD; works without slab elements). "
+    "loads (kN/m2): slab_load_to='elements' (pressure on the slab elements), "
+    "'beams' (two-way: STRAP's own global area loads with BEAM, STRAP distributes them "
+    "to the surrounding beams - needed for BEAMD; works without slab elements) or "
+    "'beams_x'/'beams_y' (one-way strips, 50% to each end beam; non-rectangular spaces "
+    "fall back to two-way). self_weight adds 'SELF X3 -1' for beams, columns and "
+    "elements to DEAD (density from the STRAP material). "
     "point_loads_json: [{x, y, dead?, live?}] kN - on a beam as a point beam load, "
     "else at a model node. flanged_beams: a 3rd/4th parallel line beside a beam makes "
     "it an L/T section (flange_thickness, default slab_thickness; plane models). "
-    "dead_load/live_load: uniform kN/m on all beams. The "
+    "dead_load/live_load: uniform kN/m on all beams. force_unit 'KN' or 'TON' (model "
+    "units; all loads are given in it, lengths in m). Wall openings come from the two "
+    "lines across a wall plus text on the wall layer ('80/240' height 240, '+105' sill, "
+    "default 100, text units). column_offsets (space models) writes OFFS so off-centre "
+    "columns keep their true axis. beam_piece_length splits beams so results exist "
+    "along spans. The "
     "report includes 'beamd': continuous beams, spans and end supports by the "
     "AutoSTRAP->BEAMD rules. Writes geom_in.dat (+ loads_in.dat, beamd_lines.json) "
     "to model_dir; run with strap_render_run_file + strap_run, or apply to an existing "
@@ -1123,8 +1293,9 @@ def autostrap_convert(path: str, roles_json: str, model: str = "plane",
                       slab_dead: float | None = None, slab_live: float | None = None,
                       slab_load_to: str = "elements", point_loads_json: str = "[]",
                       flanged_beams: bool = False, flange_max: float = 1.5,
-                      flange_thickness: float | None = None,
-                      model_dir: str | None = None, preview_lines: int = 40) -> dict:
+                      flange_thickness: float | None = None, force_unit: str = "KN",
+                      column_offsets: bool = False, beam_piece_length: float | None = None,
+                      self_weight: bool = False, model_dir: str | None = None, preview_lines: int = 40) -> dict:
     try:
         opts = ConvertOptions(
             roles=json.loads(roles_json), units=units, drawing_scale=drawing_scale,
@@ -1138,7 +1309,9 @@ def autostrap_convert(path: str, roles_json: str, model: str = "plane",
             slab_mesh_angle=slab_mesh_angle, slab_dead=slab_dead, slab_live=slab_live,
             slab_load_to=slab_load_to, point_loads=json.loads(point_loads_json or "[]"),
             flanged_beams=flanged_beams, flange_max=flange_max,
-            flange_thickness=flange_thickness)
+            flange_thickness=flange_thickness, force_unit=force_unit,
+            column_offsets=column_offsets, beam_piece_length=beam_piece_length,
+            self_weight=self_weight)
         dwg = read_drawing(licence.guard_path(path))
         result = convert_drawing(dwg, opts)
     except (OSError, RuntimeError, ValueError, TypeError, licence.ProtectedFileError) as exc:

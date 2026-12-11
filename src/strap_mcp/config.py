@@ -47,6 +47,7 @@ class Config:
     end_processes: bool = True             # end this run's STRAP processes when stuck/done
     launch_from: str = "model"             # STBatch working folder: model | install
     capture: bool = True                   # screenshot/text of STRAP windows before ending
+    console: bool = False                  # start STBatch in a console of its own (STBatch help)
 
     # --- output shaping ----------------------------------------------------
     delimiter: str = ","                   # delimiter used in delimited report output
@@ -74,6 +75,8 @@ class Config:
             launch_from=(env.get("STRAP_MCP_LAUNCH_FROM") or "model").strip().lower(),
             capture=env.get("STRAP_MCP_CAPTURE", "1").strip().lower()
             not in {"0", "false", "no", "off"},
+            console=env.get("STRAP_MCP_CONSOLE", "0").strip().lower()
+            in {"1", "true", "yes", "on"},
             delimiter=env.get("STRAP_MCP_DELIMITER", ","),
         )
 
@@ -100,7 +103,7 @@ class Config:
         if self.launch_from == "install" and self.stbatch_exe:
             launch_dir = self.stbatch_exe.parent
         return {"idle_s": self.idle_s, "end_processes": self.end_processes,
-                "launch_dir": launch_dir, "capture": self.capture}
+                "launch_dir": launch_dir, "capture": self.capture, "console": self.console}
 
     @property
     def stbatch_available(self) -> bool:
@@ -121,6 +124,7 @@ class Config:
             "end_processes": self.end_processes,
             "launch_from": self.launch_from,
             "capture": self.capture,
+            "console": self.console,
             "delimiter": self.delimiter,
         }
 
