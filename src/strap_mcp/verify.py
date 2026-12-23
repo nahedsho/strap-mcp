@@ -77,7 +77,7 @@ def _step(name: str, folder: Path, run: RunFile, exe: Path, timeout: int,
                                    "created_or_modified", "result_files", "missing_outputs",
                                    "problems", "still_running", "phases", "processes_seen",
                                    "ended_processes", "last_file_change_s", "stall_kind",
-                                   "windows")},
+                                   "windows", "solution_check")},
         "error_files": result.error_text,
         "new_models": sorted(_models(folder) - before_models),
     }

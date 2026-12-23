@@ -213,13 +213,17 @@ Seen in the same run:
   built model (STBatch detached; STBatch in a console of its own, as the STBatch
   help says it is run; the same from the STRAP folder with `MODEL n DIR`; the
   hosted solver) and stops at the first that writes results; returns where each
-  one stopped. Set `STRAP_MCP_CONSOLE=1` if the console variant works
+  one stopped. Set `STRAP_MCP_CONSOLE=1` if the console variant works. Results
+  count as solved only if they are usable: STRAP can write `RESLTnnn.DAT` after
+  finding zero stiffness everywhere, so every solve also returns `solution_check`
+  (zero-stiffness warnings from `ERRnnn.TMP`, not-a-number values in the results)
 - `strap_read_results` — results of a model solved in STRAP, with one `REPORT`
   run: reactions (and their sums per load case), beam end forces at JA and JB,
   deflections, optionally slab moments; load combinations computed here by
   superposition (STRAP applies zero load to combinations from an ASCII loads
   file), a beam-force envelope, and the text to paste in STRAP's
-  "Define/revise combinations"
+  "Define/revise combinations". `ok` is false, with the reason in `error`, when
+  STBatch crashed, the report has no rows, or the solution is not usable
 - `strap_combine_results` — the same combinations on a saved results file, no STRAP
 - `strap_design_tables` — for BEAMD / ColW / Found: reactions per column (support
   node) per case and combination, beam end forces placed along each continuous

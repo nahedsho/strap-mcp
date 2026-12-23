@@ -27,6 +27,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .solutioncheck import check_solution, explain, total_dof
 from .wincapture import (
     capture_windows,
     is_message_box,
@@ -119,6 +120,25 @@ _RESULT_FILE = re.compile(r"^(RESLT|FORCE|ELRES|RESDB|DFRES)\d{3}\.DAT$", re.IGN
 #: the stiffness matrix is assembled, also when the solution then fails.
 _SOLVED_FILE = re.compile(r"^RESLT\d{3}\.DAT$", re.IGNORECASE)
 _MATRIX_FILE = re.compile(r"^MATRX\d{3}\.DAT$", re.IGNORECASE)
+#: Title of the solver's dialog with its warnings (ERRnnn.TMP).
+_WARNINGS_BOX = "warning messages"
+
+_CRASH_CODES = {0xC0000005: "access violation", 0xC00000FD: "stack overflow",
+                0xC0000135: "a DLL was not found", 0xC0000142: "a DLL failed to start",
+                0xC000013A: "interrupted", 0xC0000374: "heap corruption",
+                0xC0000409: "stack buffer overrun / fail-fast"}
+
+
+def crash_text(returncode: int | None) -> str | None:
+    """Description of a Windows crash code (NTSTATUS error, 0xC.......), else
+    None. STBatch's usual odd codes (e.g. 4360770) are not crashes."""
+    if returncode is None:
+        return None
+    code = returncode & 0xFFFFFFFF
+    if code >> 28 != 0xC:
+        return None
+    name = _CRASH_CODES.get(code)
+    return f"0x{code:08X}" + (f", {name}" if name else "")
 
 
 def read_error_file(path: Path, limit: int = 4000) -> str:
@@ -371,21 +391,25 @@ class RunResult:
     process_details: list[dict] = field(default_factory=list)  # at the stall, before ending
     host_messages: list[dict] = field(default_factory=list)    # solver host (experimental)
     command_line: list[str] = field(default_factory=list)
+    solution_check: dict | None = None        # solutioncheck.check_solution, after a solve
 
     @property
     def outputs(self) -> list[str]:
         return self.created_or_modified
 
     def summary(self) -> dict[str, object]:
+        crash = crash_text(self.returncode)
         return {
             "status": self.status,
             "ok": self.ok,
             "returncode": self.returncode,
-            "returncode_note": "STBatch is a GUI program; its return code is not a success signal",
+            "returncode_note": (f"the program crashed ({crash})" if crash else "STBatch is a GUI "
+                                "program; its return code is not a success signal"),
             "seconds": round(self.seconds, 1),
             "run_file": str(self.run_file),
             "created_or_modified": self.created_or_modified,
             "result_files": self.result_files,
+            "solution_check": self.solution_check,
             "missing_outputs": self.missing_outputs,
             "fresh_errors": self.fresh_errors,
             "error_text": self.error_text,
@@ -493,7 +517,11 @@ def run_stbatch(
       the folder is quiet for ``settle_s``; or, with SOLVE, a fresh
       RESLTnnn.DAT exists and nothing has changed for ``done_quiet_s`` while
       the solver window is still open (it waits for a click). The processes
-      this run started are then ended.
+      this run started are then ended. The solver's own "Warning messages"
+      box after the results counts as such a window.
+    * failed - ended without the expected files, with STBatch crashed, or with
+      results that are not usable (``solution_check``, see
+      :mod:`strap_mcp.solutioncheck`).
     * stalled - nothing changed for ``idle_s`` without results; the
       processes this run started are ended (``end_processes``) so the next
       run is not blocked. ``processes_seen`` shows how far the solution got.
@@ -582,7 +610,9 @@ def run_stbatch(
             break
         solved = plan.solve and any(_SOLVED_FILE.match(n) for n, st in files.items()
                                     if before.get(n) != st)
-        if solved and quiet >= done_quiet_s:
+        warned = bool(boxes) and all((w.get("title") or "").strip().lower() == _WARNINGS_BOX
+                                     for w in boxes)
+        if solved and quiet >= (min(msgbox_grace_s, done_quiet_s) if warned else done_quiet_s):
             if ours or returncode is None:
                 notes.append("results were written and the solver window stayed open; see "
                              "windows for its last screen"
@@ -591,13 +621,14 @@ def run_stbatch(
                 if capture:
                     windows = capture_windows(set(LIVE_PIDS), directory, run_file.stem)
                 if end_processes:
-                    ended = _end_ours()
+                    ended = _end_ours(watch, before_pids)
             break
         if now >= deadline:
             status = "timeout"
             break
         alive = bool(ours) or returncode is None
-        if alive and msgbox_since is not None and now - msgbox_since >= msgbox_grace_s:
+        if (alive and msgbox_since is not None and now - msgbox_since >= msgbox_grace_s
+                and not (solved and warned)):
             status, stall_kind = "stalled", "message_box"
             break
         if alive and quiet >= idle_quick_s and cpu_total - cpu_at_change < 0.5:
@@ -615,7 +646,7 @@ def run_stbatch(
             windows = capture_windows(set(LIVE_PIDS), directory, run_file.stem)
         details = process_details(set(LIVE_PIDS))
         if end_processes:
-            ended = _end_ours()
+            ended = _end_ours(watch, before_pids)
     else:
         details = []
     after = _snapshot(directory, run_file.name)
@@ -641,6 +672,17 @@ def run_stbatch(
                          "file without 'MODEL GRID' is a SPACE model, missing supports or "
                          "properties); see processes_seen for which solver stages ran, and "
                          "error_text.")
+    solution = None
+    solved_files = [n for n in changed if _SOLVED_FILE.match(n)]
+    if plan.solve and solved_files:
+        solution = check_solution(directory, int(solved_files[-1][5:8]),
+                                  total_dof(windows + timeline), set(changed))
+        remark = explain(solution)
+        if remark:
+            notes.insert(0, remark)
+    crash = crash_text(returncode)
+    if crash:
+        notes.insert(0, f"{Path(str(exe)).name} crashed ({crash}); files it wrote may be incomplete")
     if status == "stalled":
         why = {"message_box": "a STRAP message box is waiting for a click (text in windows "
                               "and error_text)",
@@ -648,7 +690,8 @@ def run_stbatch(
                                     "for input or stuck",
                }.get(stall_kind or "", "the STRAP processes kept using CPU without writing "
                                        "anything")
-        notes.insert(0, f"stopped after {quiet:.0f} s without progress and no results; "
+        got = "after writing results" if solved_files else "and no results"
+        notes.insert(0, f"stopped after {quiet:.0f} s without progress {got}; "
                         f"{why}. "
                         "See windows (title, text, screenshot) for what was on screen. "
                         + ("The processes this run started were ended." if ended else
@@ -656,10 +699,14 @@ def run_stbatch(
     elif status == "timeout":
         notes.insert(0, f"not finished after {timeout_s} s"
                         + ("; the processes this run started were ended" if ended else ""))
-    running = [] if ended else [{"pid": pid, "name": name} for pid, (name, _) in ours.items()]
+    if ended:                                  # normally none: whatever survived the ending
+        ours = {pid: v for pid, v in list_processes(watch).items() if pid not in before_pids}
+    running = [{"pid": pid, "name": name} for pid, (name, _) in ours.items()]
     if returncode is None and not ended:
         running.append({"pid": proc.pid, "name": Path(str(exe)).name})
-    ok = status == "completed" and not fresh_errors and not missing
+    unusable = solution is not None and solution["status"] == "invalid"
+    ok = (status == "completed" and not fresh_errors and not missing and not crash
+          and not unusable)
     if status == "completed" and not ok:
         status = "failed"
     result = RunResult(status, ok, returncode, run_file, time.monotonic() - t0, changed,
@@ -671,6 +718,7 @@ def run_stbatch(
     result.stall_kind = stall_kind
     result.timeline = timeline
     result.process_details = details
+    result.solution_check = solution
     return result
 
 
@@ -744,9 +792,31 @@ def process_details(pids: set[int]) -> list[dict]:
     return out
 
 
-def _end_ours() -> list[dict]:
-    """End the processes of the current run (LIVE_PIDS only)."""
-    return stop_live()
+def _end_ours(watch: frozenset[str], before_pids: set[int], clean_checks: int = 3,
+              max_checks: int = 10) -> list[dict]:
+    """End the processes of the current run, then look again: a solver being
+    ended can still start its successor (seen: solve2.exe leaving an outp.exe
+    that blocked the next run). Only processes that did not exist before the
+    run are touched."""
+    ended = stop_live()
+    done = {e["pid"] for e in ended}
+    clean = 0
+    for _ in range(max_checks):
+        time.sleep(0.3)
+        late = {pid: name for pid, (name, _) in list_processes(watch).items()
+                if pid not in before_pids and pid not in done}
+        if not late:
+            clean += 1
+            if clean >= clean_checks:
+                break
+            continue
+        clean = 0
+        LIVE_PIDS.update(late)
+        for entry in stop_live():
+            entry.setdefault("note", "started while the run was being ended")
+            ended.append(entry)
+            done.add(entry["pid"])
+    return ended
 
 
 #: STRAP processes started by the run in progress (pid -> name); used by
@@ -818,7 +888,9 @@ def run_solve_then_reports(run_file: Path, exe: Path, cwd: Path | None = None,
     if not a.ok:
         a.phases = [phase_a]
         a.missing_outputs += [o for o in plan.report_outputs if o not in a.missing_outputs]
-        a.problems.append("reports were not run: the solve did not complete")
+        unusable = a.solution_check and a.solution_check["status"] == "invalid"
+        a.problems.append("reports were not run: the solve "
+                          + ("gave no usable results" if unusable else "did not complete"))
         a.run_file = run_file
         return a
 
@@ -840,4 +912,5 @@ def run_solve_then_reports(run_file: Path, exe: Path, cwd: Path | None = None,
         a.result_files, b.missing_outputs, a.problems + b.problems, b.still_running,
         error_text={**a.error_text, **b.error_text},
         phases=[phase_a, {"run_file": str(report_path), "status": b.status,
-                          "seconds": round(b.seconds, 1)}])
+                          "seconds": round(b.seconds, 1)}],
+        solution_check=a.solution_check)

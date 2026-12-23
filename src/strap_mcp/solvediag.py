@@ -7,7 +7,9 @@ the assembly. The STBatch help says it is run "from the Command Line (DOS)";
 the MCP used to start it with no console at all.
 
 :func:`diagnose_solve` runs the variants one after another on the same model
-and stops at the first one that writes a fresh RESLTnnn.DAT:
+and stops at the first one that writes a fresh RESLTnnn.DAT. It counts as
+solved only when those results are usable (:mod:`strap_mcp.solutioncheck`);
+unusable results also end the search, since the start method did its job:
 
 * ``detached`` - STBatch with no console (the MCP default so far)
 * ``console`` - STBatch through cmd.exe in a console of its own, as the help
@@ -25,13 +27,15 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+from .solutioncheck import check_solution, explain
 from .solvehost import solve_hosted
 from .stbatch import run_stbatch, solve_checks
 
 VARIANTS = ("detached", "console", "console_install", "hosted")
 
 _KEEP = ("status", "ok", "seconds", "stall_kind", "fresh_errors", "error_text", "problems",
-         "processes_seen", "process_details", "windows", "host_messages", "command_line")
+         "processes_seen", "ended_processes", "still_running", "process_details",
+         "windows", "host_messages", "command_line")
 
 
 def _fresh_results(folder: Path, model: int, since: float) -> bool:
@@ -45,6 +49,7 @@ def diagnose_solve(model: int, folder: Path, exe: Path, strap_dir: Path | None,
                    capture: bool = True, timeout_s: int = 900) -> dict:
     attempts = []
     solved_by = None
+    unusable = None
     for variant in variants:
         problems, actions = solve_checks(str(model), True, folder, strap_dir,
                                          clear_solver_backup=True)
@@ -74,8 +79,16 @@ def diagnose_solve(model: int, folder: Path, exe: Path, strap_dir: Path | None,
                                  launch_dir=exe.parent if variant == "console_install" else None)
             summary = result.summary()
         entry.update({k: summary.get(k) for k in _KEEP if k in summary})
-        entry["solved"] = _fresh_results(folder, model, t0)
+        entry["results_written"] = _fresh_results(folder, model, t0)
+        check = None
+        if entry["results_written"]:
+            check = summary.get("solution_check") or check_solution(folder, model)
+            entry["solution_check"] = check
+        entry["solved"] = check is not None and check["status"] in ("ok", "warnings")
         attempts.append(entry)
+        if check and check["status"] == "invalid":
+            unusable = variant
+            break
         if entry["solved"]:
             solved_by = variant
             break
@@ -87,6 +100,13 @@ def diagnose_solve(model: int, folder: Path, exe: Path, strap_dir: Path | None,
                             if solved_by == "console_install" else
                             "(strap_solve_hosted)" if solved_by == "hosted" else "(the default)")
                          + ".")
+        if check["status"] == "warnings":
+            out["advice"] += f" Note: {explain(check)}."
+    elif unusable:
+        out["advice"] = (f"'{unusable}' ran the solver to the end, but {explain(check)} "
+                         "Starting the solver another way does not change the model, so the "
+                         "remaining variants were not tried. Solve the same model in STRAP "
+                         "itself to compare.")
     else:
         out["advice"] = ("No variant finished the solution. Solve in STRAP itself: main menu, "
                          "'Solve' several models in series (select the models, OK). Then read "

@@ -21,12 +21,14 @@ import threading
 import time
 from pathlib import Path
 
+from .solutioncheck import check_solution, explain, total_dof
 from .stbatch import (
     _SOLVED_FILE,
     LIVE_PIDS,
     RunResult,
     _end_ours,
     _snapshot,
+    crash_text,
     list_processes,
     process_details,
     read_error_file,
@@ -209,7 +211,7 @@ def solve_hosted(model: int, folder: Path, solver: Path, timeout_s: float = 3600
                     if capture:
                         windows = capture_windows(set(LIVE_PIDS), folder, "hosted")
                     if end_processes:
-                        ended = _end_ours()
+                        ended = _end_ours(watch, before_pids)
                 break
             if now - t0 >= timeout_s:
                 status = "timeout"
@@ -225,7 +227,7 @@ def solve_hosted(model: int, folder: Path, solver: Path, timeout_s: float = 3600
                 windows = capture_windows(set(LIVE_PIDS), folder, "hosted")
             details = process_details(set(LIVE_PIDS))
             if end_processes:
-                ended = _end_ours()
+                ended = _end_ours(watch, before_pids)
     finally:
         host.close()
 
@@ -237,7 +239,17 @@ def solve_hosted(model: int, folder: Path, solver: Path, timeout_s: float = 3600
     error_text.update(window_text_summary(windows) if status != "completed" else {})
     results = [n for n in changed if _SOLVED_FILE.match(n)]
     missing = [] if results else [f"solution results (RESLT{model:03d}.DAT)"]
-    ok = status == "completed" and bool(results) and not error_text
+    solution = None
+    if results:
+        solution = check_solution(folder, model, total_dof(windows), set(changed))
+        remark = explain(solution)
+        if remark:
+            notes.insert(0, remark)
+    crash = crash_text(proc.returncode)
+    if crash:
+        notes.insert(0, f"{solver.name} crashed ({crash}); files it wrote may be incomplete")
+    ok = (status == "completed" and solution is not None and solution["status"] != "invalid"
+          and not error_text and not crash)
     if status == "completed" and not ok:
         status = "failed"
     if status == "stalled":
@@ -251,5 +263,6 @@ def solve_hosted(model: int, folder: Path, solver: Path, timeout_s: float = 3600
     result.process_details = details
     result.stall_kind = stall_kind
     result.host_messages = host.messages
+    result.solution_check = solution
     result.command_line = [solver.name, f"MODEL{model:03d}", f"HWND{hwnd}"]
     return result

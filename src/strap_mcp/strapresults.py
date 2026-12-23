@@ -83,6 +83,27 @@ class Results:
         found = {c for _, c in self.reactions} | {c for _, c in self.beam_ends}
         return sorted(found)
 
+    @property
+    def has_rows(self) -> bool:
+        """False when the report stopped after its list of load cases."""
+        return bool(self.reactions or self.deflections or self.beam_ends or self.elements)
+
+    def require_rows(self) -> None:
+        if not self.has_rows:
+            raise ValueError("the results file has no result rows (only headings"
+                             + (f" and {len(self.loads)} load case name(s)" if self.loads else "")
+                             + "): the report run stopped before writing them, or the model "
+                             "has no results")
+
+    def remarks(self) -> list[str]:
+        """Things that are possible but suspicious in results of a loaded model."""
+        out = []
+        for what, rows in (("reactions", self.reactions), ("deflections", self.deflections)):
+            if rows and not any(any(v) for v in rows.values()):
+                out.append(f"all {what} are exactly zero in every load case: check that the "
+                           "model has loads and that its solution is valid")
+        return out
+
 
 def parse_results(text: str, delimiter: str = ",") -> Results:
     r = Results()
@@ -166,6 +187,7 @@ def combine(r: Results, combos: list[dict]) -> dict:
         raise ValueError("the report rows are STRAP combinations (combinations are defined in "
                          "this model's Results), not load cases: remove them in STRAP or read "
                          "them directly instead of combining here")
+    r.require_rows()
     cases = set(r.cases())
     out: dict = {}
     for c in combos:
@@ -249,6 +271,7 @@ def design_tables(r: Results, beamd: dict, combos: list[dict] | None = None) -> 
     and support-node numbers). Values are STRAP's member end forces at JA/JB as
     written by STBatch (its sign convention); stations are metres along the
     continuous beam."""
+    r.require_rows()
     series = _series(r, combos or [])
     columns = []
     for c in beamd.get("columns", []):

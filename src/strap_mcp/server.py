@@ -78,10 +78,12 @@ from .strapresults import (
     results_template,
     strap_paste_text,
 )
+from .solutioncheck import check_solution, explain
 from .solvehost import find_solver, solve_hosted
 from .stbatch import (
     ReportSpec,
     RunFile,
+    crash_text,
     parse_run_file,
     running_strap_programs,
     run_solve_then_reports,
@@ -516,6 +518,7 @@ def strap_run(run_file_text: str, model_dir: str | None = None, wait_s: float = 
 
 def _results_payload(csv_path: Path, combos: list[dict]) -> dict:
     r = parse_results(csv_path.read_text(errors="replace"), _cfg().delimiter)
+    r.require_rows()
     out: dict = {
         "load_cases": r.loads,
         "rows_are": "STRAP combinations" if r.by_combination else "load cases",
@@ -526,6 +529,8 @@ def _results_payload(csv_path: Path, combos: list[dict]) -> dict:
                    "unparsed_rows": r.skipped_rows},
         "output_file": str(csv_path),
     }
+    if r.remarks():
+        out["warnings"] = r.remarks()
     if combos:
         combined = combine(r, combos)
         out["combinations"] = {k: {kk: v[kk] for kk in ("factors", "reaction_sum")}
@@ -546,7 +551,9 @@ def _results_payload(csv_path: Path, combos: list[dict]) -> dict:
     "'1 1.4 2 1.6' - computed here by superposition (STRAP ignores combinations in an "
     "ASCII loads file), with a beam-force envelope and the text to paste in STRAP "
     "Results. length_unit/weight_unit (e.g. M, KN) set the report units "
-    "(#SET UNITS). Background job; STRAP must be closed."
+    "(#SET UNITS). ok=false with 'error' when the report crashed or is empty, or when the "
+    "solution itself is not usable (solution_check): do not use the numbers then. "
+    "Background job; STRAP must be closed."
 ))
 @_friendly
 def strap_read_results(model: int = 1, model_dir: str | None = None,
@@ -570,9 +577,32 @@ def strap_read_results(model: int = 1, model_dir: str | None = None,
     def work() -> dict:
         run = _run_now(prepared["run_path"], prepared["directory"])
         csv_path = prepared["directory"] / out_name
+        # Judge the solution as well: STRAP reports a meaningless one without complaint.
+        check = check_solution(prepared["directory"], model)
+        run["solution_check"] = check
+        errors = []
+        if check["status"] == "invalid":
+            errors.append(explain(check))
+        elif explain(check):
+            run["problems"] = [*run.get("problems", []), explain(check)]
+        if crash_text(run.get("returncode")):
+            errors.append(f"STBatch crashed ({crash_text(run['returncode'])}) while writing the "
+                          "report: its rows may be missing or incomplete")
+        payload: dict = {}
         if not csv_path.is_file():
-            return {**run, "ok": False, "error": "the report run wrote no output file"}
-        return {**run, **_results_payload(csv_path, combos)}
+            errors.append("the report run wrote no output file")
+        elif out_name in run.get("missing_outputs", []):
+            errors.append(f"the report run wrote no output file ({out_name} in the model folder "
+                          "is from an earlier run and was not read)")
+        else:
+            try:
+                payload = _results_payload(csv_path, combos)
+            except ValueError as exc:
+                errors.append(str(exc))
+        if errors:
+            return {**run, **payload, "ok": False, "error": "; ".join(errors),
+                    "status": "failed" if run["status"] == "completed" else run["status"]}
+        return {**run, **payload}
 
     return jobs.launch("strap_read_results", work, wait_s)
 
@@ -783,7 +813,9 @@ def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: flo
     "built model, (1) STBatch detached, (2) STBatch in a console of its own (the STBatch "
     "help says it runs from the command line), (3) the same from the STRAP program "
     "folder with MODEL n DIR, (4) the hosted solver; stops at the first that writes "
-    "RESLTnnn.DAT. Renames an interrupted-solution backup between attempts. Returns "
+    "RESLTnnn.DAT. solved_by is set only when those results are usable (solution_check "
+    "in each attempt: zero-stiffness warnings, not-a-number values). "
+    "Renames an interrupted-solution backup between attempts. Returns "
     "every attempt (status, where it stopped, windows, process parents, solver "
     "messages) and advice. Background job; STRAP must be closed."
 ))
