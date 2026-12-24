@@ -11,7 +11,9 @@ and stops at the first one that writes a fresh RESLTnnn.DAT. It counts as
 solved only when those results are usable (:mod:`strap_mcp.solutioncheck`);
 unusable results also end the search, since the start method did its job:
 
-* ``detached`` - STBatch with no console (the MCP default so far)
+* ``solve1`` - ``SOLVE1 MODELnnn`` in the model folder, as the STRAP GUI does
+  (the MCP default; solves on a licensed STRAP 2025)
+* ``detached`` - STBatch with no console (the old default)
 * ``console`` - STBatch through cmd.exe in a console of its own, as the help
   describes
 * ``console_install`` - the same, started in the STRAP program folder with
@@ -31,7 +33,7 @@ from .solutioncheck import check_solution, explain
 from .solvehost import solve_hosted
 from .stbatch import run_stbatch, solve_checks
 
-VARIANTS = ("detached", "console", "console_install", "hosted")
+VARIANTS = ("solve1", "detached", "console", "console_install", "hosted")
 
 _KEEP = ("status", "ok", "seconds", "stall_kind", "fresh_errors", "error_text", "problems",
          "processes_seen", "ended_processes", "still_running", "process_details",
@@ -44,7 +46,7 @@ def _fresh_results(folder: Path, model: int, since: float) -> bool:
 
 
 def diagnose_solve(model: int, folder: Path, exe: Path, strap_dir: Path | None,
-                   solver: Path | None, variants: tuple[str, ...] = VARIANTS,
+                   solver: Path | None, solve1: Path | None = None, variants: tuple[str, ...] = VARIANTS,
                    idle_s: float = 180.0, end_processes: bool = True,
                    capture: bool = True, timeout_s: int = 900) -> dict:
     attempts = []
@@ -61,12 +63,14 @@ def diagnose_solve(model: int, folder: Path, exe: Path, strap_dir: Path | None,
                 break                      # STRAP is open: no variant can work
             continue
         t0 = time.time()
-        if variant == "hosted":
-            if solver is None:
-                entry.update(status="skipped", problems=["SOLVSCR.EXE not found"])
+        if variant in ("hosted", "solve1"):
+            prog = solver if variant == "hosted" else solve1
+            if prog is None:
+                entry.update(status="skipped", problems=[
+                    ("SOLVSCR.EXE" if variant == "hosted" else "SOLVE1.EXE") + " not found"])
                 attempts.append(entry)
                 continue
-            result = solve_hosted(model, folder, solver, timeout_s=timeout_s, idle_s=idle_s,
+            result = solve_hosted(model, folder, prog, timeout_s=timeout_s, idle_s=idle_s,
                                   end_processes=end_processes, capture=capture)
             summary = result.summary()
             summary.update(command_line=result.command_line, host_messages=result.host_messages)
@@ -98,7 +102,10 @@ def diagnose_solve(model: int, folder: Path, exe: Path, strap_dir: Path | None,
                          + ("(set STRAP_MCP_CONSOLE=1)" if solved_by == "console" else
                             "(set STRAP_MCP_CONSOLE=1 and STRAP_MCP_LAUNCH_FROM=install)"
                             if solved_by == "console_install" else
-                            "(strap_solve_hosted)" if solved_by == "hosted" else "(the default)")
+                            "(strap_solve_hosted with solver='SOLVSCR.EXE')"
+                            if solved_by == "hosted" else
+                            "(strap_run and strap_solve_hosted already do)"
+                            if solved_by == "solve1" else "(STBatch's own SOLVE)")
                          + ".")
         if check["status"] == "warnings":
             out["advice"] += f" Note: {explain(check)}."

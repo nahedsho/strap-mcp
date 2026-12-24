@@ -1,4 +1,12 @@
-"""Host the STRAP solver from the MCP (experimental).
+"""Start the STRAP solver from the MCP.
+
+The STRAP GUI starts a solution as ``SOLVE1 MODELnnn`` in the model folder
+(process list of a licensed STRAP 2025, 24/12/2026, see :mod:`strap_mcp.solvewatch`).
+SOLVE1 starts the progress window (``SOLVSCR MODELnnn HWND<its own window>``) and
+then ``SOLVE2 MODELnnn``, which writes the results and opens OUTP (Results).
+Started the same way from here, the solution finishes. This is the default.
+
+The older attempt, kept for comparison, starts SOLVSCR itself:
 
 Seen on a licensed install (process_details): STBatch starts the solver as
 ``SOLVSCR.EXE MODELnnn HWND<handle>`` where the handle is STBatch's own
@@ -39,9 +47,20 @@ WM_COPYDATA = 0x004A
 _KEEP_MESSAGES = 200
 
 
-def find_solver(strap_dir: Path) -> Path | None:
+def default_args(solver: Path) -> list[str]:
+    """SOLVE1 takes the model only; SOLVSCR also needs its parent's window."""
+    if solver.name.lower().startswith("solvscr"):
+        return ["MODEL{model:03d}", "HWND{hwnd}"]
+    return ["MODEL{model:03d}"]
+
+
+def find_solver(strap_dir: Path, name: str = "solve1.exe") -> Path | None:
+    """The solver program in the STRAP folder (case-insensitive name).
+
+    ``solve1.exe`` is what the STRAP GUI starts; ``solvscr.exe`` is only the
+    progress window (see the module docstring)."""
     for p in strap_dir.iterdir():
-        if p.name.lower() == "solvscr.exe":
+        if p.name.lower() == name.lower():
             return p
     return None
 
@@ -148,9 +167,11 @@ class HostWindow:
 def solve_hosted(model: int, folder: Path, solver: Path, timeout_s: float = 3600,
                  idle_s: float = 180.0, idle_quick_s: float = 30.0, done_quiet_s: float = 10.0,
                  poll_s: float = 2.0, end_processes: bool = True, capture: bool = True,
-                 extra_watch: frozenset[str] = frozenset()) -> RunResult:
-    """Start ``solver MODELnnn HWND<our window>`` in ``folder`` and wait for the
-    solution (fresh RESLTnnn.DAT and a quiet folder, or the solver exiting)."""
+                 extra_watch: frozenset[str] = frozenset(),
+                 args: list[str] | None = None) -> RunResult:
+    """Start ``solver`` for model nnn in ``folder`` and wait for the solution (fresh
+    RESLTnnn.DAT and a quiet folder, or the solver exiting). The Results program
+    (OUTP) that the solver opens at the end is ended: it would block the next run."""
     run_tag = folder / f"MODEL{model:03d}"
     problems = []
     if sys.platform != "win32":
@@ -165,13 +186,14 @@ def solve_hosted(model: int, folder: Path, solver: Path, timeout_s: float = 3600
     host = HostWindow()
     hwnd = host.start()
     watch = frozenset({"solvscr.exe", "solve1.exe", "solve2.exe", "solve3.exe", "solve64.exe",
-                       "solv364.exe", "solveb.exe"}) | extra_watch
+                       "solv364.exe", "solveb.exe", "outp.exe"}) | extra_watch
     before = _snapshot(folder, "")
     before_pids = set(list_processes(watch))
     env = dict(os.environ)
     env["PATH"] = str(solver.parent) + os.pathsep + env.get("PATH", "")
     t0 = time.monotonic()
-    proc = subprocess.Popen([str(solver), f"MODEL{model:03d}", f"HWND{hwnd}"], cwd=str(folder),
+    argv = [a.format(model=model, hwnd=hwnd) for a in (args or default_args(solver))]
+    proc = subprocess.Popen([str(solver), *argv], cwd=str(folder),
                             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
     status, stall_kind = "completed", None
@@ -204,6 +226,11 @@ def solve_hosted(model: int, folder: Path, solver: Path, timeout_s: float = 3600
             quiet = now - last_change
             solved = any(_SOLVED_FILE.match(n) for n, st in files.items() if before.get(n) != st)
             if returncode is not None and not ours and quiet >= 2:
+                break
+            only_viewer = bool(ours) and all(n.lower() == "outp.exe" for n, _ in ours.values())
+            if solved and only_viewer and quiet >= 2:
+                if end_processes:
+                    ended = _end_ours(watch, before_pids)
                 break
             if solved and quiet >= done_quiet_s:
                 if ours or returncode is None:
@@ -264,5 +291,5 @@ def solve_hosted(model: int, folder: Path, solver: Path, timeout_s: float = 3600
     result.stall_kind = stall_kind
     result.host_messages = host.messages
     result.solution_check = solution
-    result.command_line = [solver.name, f"MODEL{model:03d}", f"HWND{hwnd}"]
+    result.command_line = [solver.name, *argv]
     return result

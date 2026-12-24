@@ -339,8 +339,9 @@ def large_model_note(home: Path, model: int, strap_dir: Path | None) -> str | No
     limit = nodes_no_ask(strap_dir)
     if len(nodes) > limit:
         return (f"note: about {len(nodes)} nodes, more than STRAP.INI [SOLVER] NodesNoAsk="
-                f"{limit}: the solver asks a question before solving such models and a batch "
-                "solve then waits. Solve this model in STRAP.")
+                f"{limit}: STRAP may open a 'Stiffness matrix' window (Save / Do not save, Regular / "
+                "Iterative) and wait. If it does, press Solve in it on the STRAP computer, or "
+                "raise NodesNoAsk (atir_ini_set) so it does not ask.")
     return None
 
 
@@ -864,17 +865,93 @@ def _geom_models(folder: Path) -> set[int]:
         return set()
 
 
+def split_build(text: str) -> str | None:
+    """The run file without SOLVE and the REPORT lines after it, or None when
+    nothing is left to build (only the MODEL line)."""
+    kept, solve = [], False
+    for line in text.splitlines():
+        word = line.split()[0].upper() if line.split() else ""
+        if word == "SOLVE":
+            solve = True
+        elif word and word != "END" and not (solve and word == "REPORT"):
+            kept.append(line)
+    if all(ln.split()[0].upper() == "MODEL" for ln in kept):
+        return None
+    return "\n".join([*kept, "END"]) + "\n"
+
+
+def _solve_like_gui(run_file: Path, text: str, plan: RunPlan, solve1: Path, exe: Path,
+                    cwd: Path | None, runner: dict) -> RunResult:
+    """Build with STBatch (no SOLVE), then ``SOLVE1 MODELnnn`` as the STRAP GUI does.
+    STBatch's own SOLVE stops after the matrix assembly on a real install."""
+    from .solvehost import solve_hosted
+
+    directory = cwd or run_file.parent
+    home = Path(plan.model_dir) if plan.model_dir else directory
+    problems = preflight(plan, directory)
+    if problems:
+        return RunResult("refused", False, None, run_file, problems=problems)
+    before = _geom_models(home)
+    phases: list[dict] = []
+    changed: list[str] = []
+    seconds = 0.0
+    build = split_build(text)
+    if build:
+        path = run_file.with_name(f"{run_file.stem}_build.dat")
+        path.write_text(build, encoding="ascii", newline="\r\n")
+        a = run_stbatch(path, exe, cwd=cwd, **runner)
+        phases.append({"run_file": str(path), "status": a.status, "seconds": round(a.seconds, 1)})
+        if not a.ok:
+            a.phases, a.run_file = phases, run_file
+            a.problems.append("the model was not built, so it was not solved")
+            return a
+        changed, seconds = a.created_or_modified, a.seconds
+    models = _geom_models(home)
+    if plan.model.isdigit():
+        number = int(plan.model)
+    else:
+        candidates = models - before if plan.model == "NEW" else models
+        if len(candidates) != 1:
+            return RunResult("failed", False, None, run_file, seconds, changed, phases=phases,
+                             problems=[f"cannot tell which model number MODEL {plan.model} is "
+                                       f"(models in the folder: {sorted(models)}); solve it "
+                                       "with 'MODEL <number>' + 'SOLVE'"])
+        number = candidates.pop()
+    idle = float(runner.get("idle_s", 180.0))
+    options = {"idle_quick_s": idle} if large_model_note(home, number, solve1.parent) else {}
+    r = solve_hosted(number, home, solve1, timeout_s=runner.get("timeout_s", 3600), idle_s=idle,
+                     end_processes=runner.get("end_processes", True),
+                     capture=runner.get("capture", True), **options)
+    phases.append({"command_line": r.command_line, "status": r.status,
+                   "seconds": round(r.seconds, 1)})
+    r.run_file, r.phases = run_file, phases
+    r.seconds += seconds
+    r.created_or_modified = sorted(set(changed) | set(r.created_or_modified))
+    return r
+
+
+def _find_solve1(exe: Path) -> Path | None:
+    if sys.platform != "win32" or not exe.parent.is_dir():
+        return None
+    return next((p for p in exe.parent.iterdir() if p.name.lower() == "solve1.exe"), None)
+
+
 def run_solve_then_reports(run_file: Path, exe: Path, cwd: Path | None = None,
                            **runner) -> RunResult:
-    """Run a run file; when REPORT lines follow SOLVE, run them as a second
+    """Run a run file. With SOLVE and SOLVE1.EXE in the STRAP folder, the model is
+    built by STBatch and solved like the GUI does (:func:`_solve_like_gui`);
+    without SOLVE1, STBatch solves. When REPORT lines follow SOLVE, run them as a second
     STBatch call after the whole solution has finished (see
     :func:`split_solve_and_reports`). Otherwise the same as :func:`run_stbatch`."""
     directory = cwd or run_file.parent
     text = run_file.read_text(errors="replace")
     first, second = split_solve_and_reports(text)
-    if second is None:
-        return run_stbatch(run_file, exe, cwd=cwd, **runner)
     plan = parse_run_file(text)
+    solve1 = _find_solve1(exe) if plan.solve else None
+    if second is None:
+        if solve1:
+            return _solve_like_gui(run_file, text, plan, solve1, exe, cwd, runner)
+        return run_stbatch(run_file, exe, cwd=cwd, **runner)
     problems = preflight(plan, directory)
     if problems:
         return RunResult("refused", False, None, run_file, problems=problems)
@@ -883,10 +960,15 @@ def run_solve_then_reports(run_file: Path, exe: Path, cwd: Path | None = None,
     before = _geom_models(home)
     solve_path = run_file.with_name(f"{run_file.stem}_solve.dat")
     solve_path.write_text(first, encoding="ascii", newline="\r\n")
-    a = run_stbatch(solve_path, exe, cwd=cwd, **runner)
-    phase_a = {"run_file": str(solve_path), "status": a.status, "seconds": round(a.seconds, 1)}
+    if solve1:
+        a = _solve_like_gui(solve_path, first, parse_run_file(first), solve1, exe, cwd, runner)
+        phase_a = a.phases
+    else:
+        a = run_stbatch(solve_path, exe, cwd=cwd, **runner)
+        phase_a = [{"run_file": str(solve_path), "status": a.status,
+                    "seconds": round(a.seconds, 1)}]
     if not a.ok:
-        a.phases = [phase_a]
+        a.phases = phase_a
         a.missing_outputs += [o for o in plan.report_outputs if o not in a.missing_outputs]
         unusable = a.solution_check and a.solution_check["status"] == "invalid"
         a.problems.append("reports were not run: the solve "
@@ -911,6 +993,6 @@ def run_solve_then_reports(run_file: Path, exe: Path, cwd: Path | None = None,
         a.fresh_errors + [e for e in b.fresh_errors if e not in a.fresh_errors],
         a.result_files, b.missing_outputs, a.problems + b.problems, b.still_running,
         error_text={**a.error_text, **b.error_text},
-        phases=[phase_a, {"run_file": str(report_path), "status": b.status,
+        phases=[*phase_a, {"run_file": str(report_path), "status": b.status,
                           "seconds": round(b.seconds, 1)}],
         solution_check=a.solution_check)

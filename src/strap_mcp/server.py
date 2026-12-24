@@ -66,27 +66,17 @@ from .loads import (
 from .modelfiles import apply_to_model
 from .report import ReportTemplate, full_model_template
 from .results import parse_report
-from .solvediag import diagnose_solve
-from .strapresults import (
-    BEAM_FIELDS,
-    combine,
-    design_tables,
-    envelope,
-    parse_combinations,
-    parse_results,
-    reaction_sums,
-    results_template,
-    strap_paste_text,
-)
 from .solutioncheck import check_solution, explain
+from .solvediag import diagnose_solve
 from .solvehost import find_solver, solve_hosted
+from .solvewatch import watch_solver
 from .stbatch import (
     ReportSpec,
     RunFile,
     crash_text,
     parse_run_file,
-    running_strap_programs,
     run_solve_then_reports,
+    running_strap_programs,
     solve_checks,
     stop_live,
 )
@@ -99,6 +89,17 @@ from .steeltab import (
     parse_ascii,
     read_usersect,
     render_ascii,
+)
+from .strapresults import (
+    BEAM_FIELDS,
+    combine,
+    design_tables,
+    envelope,
+    parse_combinations,
+    parse_results,
+    reaction_sums,
+    results_template,
+    strap_paste_text,
 )
 from .verify import EXPORTS, export_run_file, run_verification
 
@@ -199,8 +200,8 @@ def _workspace(model_dir: Path) -> Path:
 @server.tool(description="Report whether STRAP/STBatch/BeamD were found and the current safety settings.")
 def strap_health() -> dict:
     return {"version": __version__, **_cfg().status(),
-            "solve_tools": ["strap_run (STBatch)", "strap_solve_hosted (experimental, keeps the "
-                            "solver's parent window open)"]}
+            "solve_tools": ["strap_run with SOLVE (builds with STBatch, solves with SOLVE1 as "
+                            "the STRAP GUI does)", "strap_solve_hosted (solve a built model)"]}
 
 
 @server.tool(description=(
@@ -767,16 +768,16 @@ def strap_apply_to_model(model_dir: str, model: int = 1, geometry_file: str | No
 
 
 @server.tool(description=(
-    "EXPERIMENTAL. Solve an existing model by starting STRAP's solver directly, the "
-    "way STBatch does (SOLVSCR.EXE MODELnnn HWND<window>), but with a hidden window of "
-    "this MCP as the parent that stays open for the whole solution. On a real "
-    "install the batch solve stopped after the matrix assembly once STBatch (the "
-    "parent) had exited; this keeps the parent alive. Build the model first with "
-    "strap_run (MODEL NEW + GEOM + LOADS, no SOLVE). Returns status as strap_run plus "
-    "host_messages (what the solver sent to the parent window). Background job."
+    "Solve an existing (built) model the way the STRAP GUI does: SOLVE1 MODELnnn in the "
+    "model folder. Build the model first with strap_run (MODEL NEW + GEOM + LOADS), or "
+    "use strap_run with SOLVE, which does both. Large models may open a "
+    "'Stiffness matrix' window in which the user must press Solve. STRAP must be closed. "
+    "Returns status as strap_run. solver='SOLVSCR.EXE' runs the older experiment; args "
+    "overrides the arguments ({model} and {hwnd} placeholders). Background job."
 ))
 def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: float = 45,
-                       clear_solver_backup: bool = False) -> dict:
+                       clear_solver_backup: bool = False, solver: str = "SOLVE1.EXE",
+                       args: str | None = None) -> dict:
     cfg = _cfg()
     directory = _resolve_dir(model_dir)
     refusal = _executor_gate(cfg)
@@ -784,9 +785,11 @@ def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: flo
         return refusal
     if cfg.dry_run:
         return {"ok": False, "dry_run": True, "note": "dry_run enabled; the solver was NOT started."}
-    solver = find_solver(cfg.stbatch_exe.parent)
+    solver_name = solver
+    solver = find_solver(cfg.stbatch_exe.parent, solver_name)
     if solver is None:
-        return {"ok": False, "error": f"SOLVSCR.EXE not found next to {cfg.stbatch_exe}"}
+        return {"ok": False, "error": f"{solver_name} not found next to {cfg.stbatch_exe}"}
+    argv = args.split() if args else None
     busy = jobs.active()
     if busy:
         return {"ok": False, "status": "busy", "job_id": busy.id,
@@ -799,10 +802,11 @@ def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: flo
     def work() -> dict:
         result = solve_hosted(model, directory, solver, timeout_s=cfg.timeout_s,
                               idle_s=cfg.idle_s, end_processes=cfg.end_processes,
-                              capture=cfg.capture)
+                              capture=cfg.capture, args=argv,
+                              **({"idle_quick_s": cfg.idle_s} if actions else {}))
         out = result.summary()
         out.update(model_dir=str(directory), command_line=result.command_line,
-                   host_messages=result.host_messages)
+                   host_messages=result.host_messages, actions=actions)
         return out
 
     return jobs.launch("strap_solve_hosted", work, wait_s)
@@ -810,9 +814,10 @@ def strap_solve_hosted(model: int = 1, model_dir: str | None = None, wait_s: flo
 
 @server.tool(description=(
     "Find out how this STRAP install solves in batch: tries, one after another on a "
-    "built model, (1) STBatch detached, (2) STBatch in a console of its own (the STBatch "
-    "help says it runs from the command line), (3) the same from the STRAP program "
-    "folder with MODEL n DIR, (4) the hosted solver; stops at the first that writes "
+    "built model, (1) SOLVE1 as the STRAP GUI does, (2) STBatch detached, "
+    "(3) STBatch in a console of its own (the STBatch "
+    "help says it runs from the command line), (4) the same from the STRAP program "
+    "folder with MODEL n DIR, (5) the hosted SOLVSCR; stops at the first that writes "
     "RESLTnnn.DAT. solved_by is set only when those results are usable (solution_check "
     "in each attempt: zero-stiffness warnings, not-a-number values). "
     "Renames an interrupted-solution backup between attempts. Returns "
@@ -832,10 +837,11 @@ def strap_solve_diagnose(model: int = 1, model_dir: str | None = None,
     if busy:
         return {"ok": False, "status": "busy", "job_id": busy.id,
                 "error": f"job {busy.id} is still running; check it with strap_job_status"}
-    solver = find_solver(cfg.stbatch_exe.parent)
+    solver = find_solver(cfg.stbatch_exe.parent, "solvscr.exe")
+    solve1 = find_solver(cfg.stbatch_exe.parent)
 
     def work() -> dict:
-        out = diagnose_solve(model, directory, cfg.stbatch_exe, cfg.strap_dir, solver,
+        out = diagnose_solve(model, directory, cfg.stbatch_exe, cfg.strap_dir, solver, solve1,
                              idle_s=cfg.idle_s, end_processes=cfg.end_processes,
                              capture=cfg.capture)
         out["ok"] = out["solved_by"] is not None
@@ -843,6 +849,31 @@ def strap_solve_diagnose(model: int = 1, model_dir: str | None = None,
         return out
 
     return jobs.launch("strap_solve_diagnose", work, wait_s)
+
+
+@server.tool(description=(
+    "Read-only: watch the STRAP program folder's processes while the USER solves in the "
+    "STRAP GUI (models list > Solve), and report every new process with its command "
+    "line, working folder and parent (psutil only; nothing is started, clicked or "
+    "typed). Start it, then solve in STRAP within duration_s. Stops 5 s after the last "
+    "new process ended. Use the result to see which program drives the solution and "
+    "with which arguments (e.g. SOLVE1.EXE), then try strap_solve_hosted with that "
+    "solver. Background job."
+))
+def strap_watch_solve(duration_s: float = 120, wait_s: float = 2) -> dict:
+    cfg = _cfg()
+    if cfg.strap_dir is None:
+        return {"ok": False, "error": "STRAP folder not found"}
+    busy = jobs.active()
+    if busy:
+        return {"ok": False, "status": "busy", "job_id": busy.id,
+                "error": f"job {busy.id} is still running; check it with strap_job_status"}
+    strap_dir = cfg.strap_dir
+
+    def work() -> dict:
+        return watch_solver(strap_dir, duration_s=duration_s)
+
+    return jobs.launch("strap_watch_solve", work, wait_s)
 
 
 @server.tool(description=(

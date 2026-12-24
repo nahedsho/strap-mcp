@@ -91,7 +91,7 @@ active is refused with `status: "busy"`.
 
 STBatch starts the report while the solver is still running, so a REPORT after
 SOLVE in the same run file is written without results. `strap_run` therefore
-runs the part up to SOLVE, waits for the whole solution, and then runs the
+builds the model with STBatch, solves it with `SOLVE1` like the GUI, waits for the whole solution, and then runs the
 REPORT lines as a second STBatch call on the solved model (`phases` in the
 result). `MODEL n` runs are pre-checked: `GEOMnnn.DAT` must exist, and SOLVE
 without LOADS needs `FORCEnnn.DAT` (otherwise the solver stops with IO-09).
@@ -187,13 +187,18 @@ Seen in the same run:
 - `/ LOAD COMBINATIONS` in an ASCII loads file creates the load case but STRAP
   applies **zero** load. Define combinations in STRAP Results instead
   (manual 12.1.6.3); `strap_render_loads` warns about this.
-- The batch solve (STBatch `SOLVE`) and `strap_solve_hosted` both stop before the
-  solution finishes: build with the MCP, **solve in the STRAP GUI**, then read
-  results with a `REPORT` run.
+- STBatch's own `SOLVE` stops after the matrix assembly. The STRAP GUI starts
+  `SOLVE1 MODELnnn` in the model folder instead; the MCP now does the same and the
+  solution finishes (STRAP 2025: three grid slabs of 216 to 3132 nodes in 4 to 9 s,
+  reactions equal to the applied loads).
+- Large models can open a "Stiffness matrix" window: press Solve in it, or raise
+  STRAP.INI `[SOLVER] NodesNoAsk` with `atir_ini_set`. Seen with `NodesNoAsk=1000`:
+  3132 nodes asked in a GUI solve, 2337 nodes solved without a question, so the limit in
+  use may be another one (a per-user setting, or the default 3000).
 - STBatch leaves `autolog.exe` running and a `LOCKnnn.DAT` in the model folder;
   neither means STRAP is open, and the MCP no longer treats them that way.
 
-## Tools (35)
+## Tools (36)
 
 **Session** — `strap_health`
 
@@ -204,13 +209,12 @@ Seen in the same run:
 - `strap_render_loads`, `strap_render_run_file`, `strap_render_report`
 - `strap_run`, `strap_solve_and_report` — run STBatch
 - `strap_job_status` — result of a background STBatch job
-- `strap_solve_hosted` — **experimental**: solve a built model by starting STRAP's
-  solver the way STBatch does (`SOLVSCR.EXE MODELnnn HWND<window>`), with a hidden
-  MCP window as the parent that stays open for the whole solution (on a real
-  install the batch solve stopped once STBatch, the parent, had exited); records
-  the messages the solver sends to its parent
+- `strap_solve_hosted` — solve a built model as the STRAP GUI does (`SOLVE1 MODELnnn`
+  in the model folder); `solver="SOLVSCR.EXE"` runs the older experiment
+- `strap_watch_solve` — read-only: list the programs STRAP starts, with their command
+  lines, while the user solves in the GUI
 - `strap_solve_diagnose` — one call that tries every documented way to solve a
-  built model (STBatch detached; STBatch in a console of its own, as the STBatch
+  built model (SOLVE1 as the GUI does; STBatch detached; STBatch in a console of its own, as the STBatch
   help says it is run; the same from the STRAP folder with `MODEL n DIR`; the
   hosted solver) and stops at the first that writes results; returns where each
   one stopped. Set `STRAP_MCP_CONSOLE=1` if the console variant works. Results
@@ -304,8 +308,8 @@ Seen in the same run:
    what was detected (and what was not).
 3. Build: `strap_run` with `MODEL NEW <title>` / `GEOM geom_in.dat` /
    `LOADS loads_in.dat` / `END`.
-4. Solve: `strap_solve_diagnose` once per installation; if no variant solves,
-   solve in STRAP (main menu: select the models, Solve - several models in series).
+4. Solve: `strap_solve_hosted` (or `SOLVE` in the run file of step 3). If it does not
+   finish, `strap_solve_diagnose` shows where each way of solving stops.
 5. Results: `strap_read_results` (with your combinations), then
    `strap_design_tables` for BEAMD / ColW / Found.
 
@@ -314,9 +318,8 @@ Seen in the same run:
 - Solving and exporting go through STBatch; ColW, Found and BeamD **design
   runs** have no documented headless trigger. Their settings are editable here;
   their project files (`.CLM`, BeamD, Found) are not decoded yet.
-- Batch solving: on the laptop tested so far, STBatch `SOLVE` and the hosted
-  solver stop before the results; `strap_solve_diagnose` tries the remaining
-  documented variants. Otherwise solve in STRAP and read results with the MCP.
+- Solving uses `SOLVE1 MODELnnn`, the command the STRAP GUI runs. ATIR does not
+  document it; it was read from the process list and tested on one STRAP 2025 install.
 - `autostrap_convert` meshes slabs only where beams, walls and contours are
   parallel/perpendicular to the mesh direction (`slab_mesh_angle`); with one
   drawing per floor, a column or wall standing on nothing below (no beam,
